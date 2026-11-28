@@ -98,7 +98,8 @@ export function createStorageService(provider: StorageProvider): StorageService 
       const byteSize = input.body.length;
       const contentType = input.contentType.trim().toLowerCase();
       // Callers can durably record the generated key before any storage side effect.
-      await input.beforeWrite?.(objectKey);
+      const sha256 = hashBuffer(input.body);
+      await input.beforeWrite?.(objectKey, sha256);
       await provider.putObject({
         objectKey,
         body: input.body,
@@ -112,7 +113,7 @@ export function createStorageService(provider: StorageProvider): StorageService 
         objectKey,
         contentType,
         byteSize,
-        sha256: hashBuffer(input.body),
+        sha256,
         originalFilename: input.originalFilename,
       };
     },
@@ -127,9 +128,9 @@ export function createStorageService(provider: StorageProvider): StorageService 
       return provider.headObject({ objectKey });
     },
 
-    async deleteObject(companyId: string, objectKey: string) {
+    async deleteObject(companyId: string, objectKey: string, ifMatch?: string) {
       ensureCompanyPrefix(companyId, objectKey);
-      await provider.deleteObject({ objectKey });
+      await provider.deleteObject({ objectKey, ifMatch });
     },
   };
 }

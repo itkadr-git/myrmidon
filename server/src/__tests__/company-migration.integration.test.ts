@@ -1124,9 +1124,9 @@ describe("company migration dry run", () => {
     await storage.putFile({
       companyId: destination.id, namespace: "assets/general", originalFilename: "fixture.png",
       contentType: "image/png", body: Buffer.from("fixture"),
-      beforeWrite: async (objectKey) => {
+      beforeWrite: async (objectKey, sha256) => {
         key = objectKey;
-        await companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, objectKey);
+        await companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, objectKey, sha256);
       },
     });
     expect(await companyTransferRunService.acknowledgeMigrationObjectDeletion(db, run.id, destination.id, key)).toBe(false);
@@ -1152,9 +1152,9 @@ describe("company migration dry run", () => {
     await storage.putFile({
       companyId: destination.id, namespace: "assets/general", originalFilename: "logo.png",
       contentType: "image/png", body: Buffer.from("recovery fixture"),
-      beforeWrite: async (objectKey) => {
+      beforeWrite: async (objectKey, sha256) => {
         key = objectKey;
-        await companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, objectKey);
+        await companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, objectKey, sha256);
       },
     });
 
@@ -1183,12 +1183,12 @@ describe("company migration dry run", () => {
     expect(await companyTransferRunService.claimApply(db, run.id)).toBe(true);
     const destination = await companyService(db).create({ name: "Storage cleanup destination" }, { transferRunId: run.id });
     const storage = createStorageService(createLocalDiskStorageProvider(root));
-    const put = (companyId: string, beforeWrite?: (key: string) => Promise<void>) => storage.putFile({
+    const put = (companyId: string, beforeWrite?: (key: string, sha256: string) => Promise<void>) => storage.putFile({
       companyId, namespace: "assets/general", originalFilename: "fixture.txt",
       contentType: "text/plain", body: Buffer.from("fixture"), beforeWrite,
     });
     const original = await put(source!.id);
-    const reserve = (key: string) => companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key);
+    const reserve = (key: string, sha256: string) => companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key, sha256);
     const deleted = await put(destination.id, reserve);
     const remaining = await put(destination.id, reserve);
     await companyTransferRunService.releaseApplyClaim(db, run.id, "interrupted");
@@ -1212,7 +1212,7 @@ describe("company migration dry run", () => {
     await expect(recoverMigrationStorage(db, failingStorage, source!.id, run.id))
       .rejects.toThrow("Migration storage recovery failed");
     const failed = await companyTransferRunService.getRun(db, run.id);
-    expect(failed).toMatchObject({ status: "failed", completedParts: [deleted.objectKey, remaining.objectKey] });
+    expect(failed).toMatchObject({ status: "failed", completedParts: [remaining.objectKey] });
     expect(failed?.error).not.toContain("provider detail canary");
     await expect(recoverMigrationStorage(db, storage, source!.id, run.id)).resolves.toEqual({ runId: run.id, status: "rolled_back" });
     expect(await companyTransferRunService.getRun(db, run.id)).toMatchObject({ companyId: destination.id, completedParts: [] });
@@ -1392,7 +1392,7 @@ describe("company migration dry run", () => {
       containerRef: { kind: "company_migration", sourceCompanyId: "source" },
     }).returning();
     const key = `${destination!.id}/assets/general/2026/11/16/12345678-1234-4123-8123-123456789abc-file`;
-    await expect(companyTransferRunService.reserveMigrationObject(db, run!.id, destination!.id, key)).rejects.toThrow();
+    await expect(companyTransferRunService.reserveMigrationObject(db, run!.id, destination!.id, key, "0".repeat(64))).rejects.toThrow();
     expect((await companyTransferRunService.getRun(db, run!.id))?.completedParts).toEqual([]);
   });
 
@@ -1423,16 +1423,16 @@ describe("company migration dry run", () => {
     const storage = createStorageService(createLocalDiskStorageProvider(root));
     const input = { companyId: destination.id, namespace: "assets/general", originalFilename: "asset.txt", contentType: "text/plain", body: Buffer.from("asset") };
     let key = "";
-    await storage.putFile({ ...input, beforeWrite: async (objectKey) => {
+    await storage.putFile({ ...input, beforeWrite: async (objectKey, sha256) => {
       key = objectKey;
-      await companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, objectKey);
-      await companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, objectKey);
+      await companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, objectKey, sha256);
+      await companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, objectKey, sha256);
     } });
     expect((await companyTransferRunService.getRun(db, run.id))?.completedParts).toEqual([key]);
-    await expect(companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, `other/${key}`)).rejects.toThrow();
-    await expect(companyTransferRunService.reserveMigrationObject(db, run.id, "other", key)).rejects.toThrow();
+    await expect(companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, `other/${key}`, "0".repeat(64))).rejects.toThrow();
+    await expect(companyTransferRunService.reserveMigrationObject(db, run.id, "other", key, "0".repeat(64))).rejects.toThrow();
     await companyTransferRunService.releaseApplyClaim(db, run.id, "interrupted");
-    await expect(companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key)).rejects.toThrow();
+    await expect(companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key, "0".repeat(64))).rejects.toThrow();
     expect((await companyTransferRunService.getRun(db, run.id))?.completedParts).toEqual([key]);
   });
 
@@ -1467,7 +1467,7 @@ describe("company migration dry run", () => {
     expect(await companyTransferRunService.claimApply(db, run.id)).toBe(true);
     const destination = await companyService(db).create({ name: "Acknowledgement destination" }, { transferRunId: run.id });
     const key = `${destination.id}/assets/general/2026/11/16/550e8400-e29b-41d4-a716-446655440000-file`;
-    await companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key);
+    await companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key, "0".repeat(64));
     await companyTransferRunService.releaseApplyClaim(db, run.id, "interrupted");
     expect(await companyTransferRunService.claimMigrationRollback(db, run.id, source!.id)).toBe(true);
     await db.update(companyTransferRuns).set({
@@ -1484,7 +1484,7 @@ describe("company migration dry run", () => {
     expect(await companyTransferRunService.claimApply(db, run.id)).toBe(true);
     const destination = await companyService(db).create({ name: "Detached acknowledgement destination" }, { transferRunId: run.id });
     const key = `${destination.id}/assets/general/2026/11/16/550e8400-e29b-41d4-a716-446655440000-file`;
-    await companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key);
+    await companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key, "0".repeat(64));
     await companyTransferRunService.releaseApplyClaim(db, run.id, "interrupted");
     expect(await companyTransferRunService.claimMigrationRollback(db, run.id, source!.id)).toBe(true);
     await db.update(companyTransferRuns).set({ companyId: null }).where(eq(companyTransferRuns.id, run.id));
@@ -1501,7 +1501,7 @@ describe("company migration dry run", () => {
       containerRef: { kind: "company_migration", sourceCompanyId: "", destinationClaimed: true, destinationCompanyId: destination.id },
     }).where(eq(companyTransferRuns.id, run.id));
     const key = `${destination.id}/assets/general/2026/11/16/550e8400-e29b-41d4-a716-446655440000-file`;
-    await expect(companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key)).rejects.toThrow();
+    await expect(companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key, "0".repeat(64))).rejects.toThrow();
     await companyTransferRunService.releaseApplyClaim(db, run.id, "interrupted");
     expect(await companyTransferRunService.claimMigrationRollback(db, run.id, "")).toBe(false);
     expect((await companyTransferRunService.getRun(db, run.id))?.completedParts).toEqual([]);
@@ -1516,7 +1516,7 @@ describe("company migration dry run", () => {
     }).where(eq(companyTransferRuns.id, run.id));
     const key = `${destination.id}/assets/general/2026/11/16/550e8400-e29b-41d4-a716-446655440000-file`;
 
-    await expect(companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key)).rejects.toThrow();
+    await expect(companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key, "0".repeat(64))).rejects.toThrow();
     expect((await companyTransferRunService.getRun(db, run.id))?.completedParts).toEqual([]);
   });
 
@@ -1530,7 +1530,7 @@ describe("company migration dry run", () => {
     }).where(eq(companyTransferRuns.id, run.id));
     const key = `${destination.id}/assets/general/2026/11/16/550e8400-e29b-41d4-a716-446655440000-file`;
 
-    await expect(companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key)).rejects.toThrow();
+    await expect(companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key, "0".repeat(64))).rejects.toThrow();
     expect((await companyTransferRunService.getRun(db, run.id))?.completedParts).toEqual([]);
   });
 
@@ -1551,7 +1551,7 @@ describe("company migration dry run", () => {
       `${destination.id}/issues/private-secret-canary/2026/11/16/550e8400-e29b-41d4-a716-446655440000-file`,
     ];
     for (const key of invalidKeys) {
-      await expect(companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key)).rejects.toThrow();
+      await expect(companyTransferRunService.reserveMigrationObject(db, run.id, destination.id, key, "0".repeat(64))).rejects.toThrow();
     }
     expect((await companyTransferRunService.getRun(db, run.id))?.completedParts).toEqual([]);
   });
@@ -1696,7 +1696,7 @@ describe("company migration dry run", () => {
     const stored = await storage.putFile({
       companyId: destination.id, namespace: `issues/${firstId}`, originalFilename: "batch.txt",
       contentType: "text/plain", body: Buffer.from("batch attachment"),
-      beforeWrite: (key) => ledger.reserveMigrationObject(db, run.id, destination.id, key),
+      beforeWrite: (key, sha256) => ledger.reserveMigrationObject(db, run.id, destination.id, key, sha256),
     });
     const attachment = {
       ...stored, companyId: destination.id, issueId: firstId, issueCommentId: null,
@@ -1958,7 +1958,7 @@ describe("company migration dry run", () => {
     const upload = () => storage.putFile({
       companyId: destination.id, namespace: "assets/companies", originalFilename: "logo.png",
       contentType: "image/png", body: Buffer.from("synthetic logo"),
-      beforeWrite: (objectKey) => ledger.reserveMigrationObject(db, run.id, destination.id, objectKey),
+      beforeWrite: (objectKey, sha256) => ledger.reserveMigrationObject(db, run.id, destination.id, objectKey, sha256),
     });
     const first = await upload();
     const [unclaimed] = await db.insert(companies).values({ name: "Unclaimed asset company", issuePrefix: "UAC" }).returning();
@@ -2002,7 +2002,7 @@ describe("company migration dry run", () => {
     const stored = await storage.putFile({
       companyId: destination.id, namespace: `issues/${issue!.id}`, originalFilename: "fixture.txt",
       contentType: "text/plain", body: Buffer.from("synthetic attachment"),
-      beforeWrite: (key) => ledger.reserveMigrationObject(db, run.id, destination.id, key),
+      beforeWrite: (key, sha256) => ledger.reserveMigrationObject(db, run.id, destination.id, key, sha256),
     });
     const before = await ledger.getRun(db, run.id);
     await expect(recordMigrationAsset(db, run.id, destination.id, stored, {
@@ -2594,8 +2594,8 @@ describe("company migration dry run", () => {
     const statusUrl = `/api/companies/${source!.id}/migrations/${run!.id}`;
     const rollBack = () => request(app).post(rollbackUrl).send({ confirm: "recover orphan logo" });
     const deleteObject = storage.deleteObject.bind(storage);
-    const interruptedDelete = vi.spyOn(storage, "deleteObject").mockImplementationOnce(async (companyId, objectKey) => {
-      await deleteObject(companyId, objectKey);
+    const interruptedDelete = vi.spyOn(storage, "deleteObject").mockImplementationOnce(async (companyId, objectKey, ifMatch) => {
+      await deleteObject(companyId, objectKey, ifMatch);
       throw new Error("fixture: deletion committed before acknowledgement");
     });
     try {
@@ -2682,9 +2682,17 @@ describe("company migration dry run", () => {
       const [orphan] = checkpoint!.completedParts;
       expect((await storage.headObject(destinationId, orphan!)).exists).toBe(true);
 
+      const objectPath = path.join(root, orphan!);
+      const replacement = Buffer.from("edited logo");
+      await writeFile(objectPath, replacement);
+      expect((await apply()).status).toBe(409);
+      expect(await companyTransferRunService.getRun(db, runId)).toEqual(checkpoint);
+      expect(await readFile(objectPath)).toEqual(replacement);
+      await writeFile(objectPath, "source logo");
+
       const remove = storage.deleteObject.bind(storage);
-      const deletion = vi.spyOn(storage, "deleteObject").mockImplementationOnce(async (companyId, objectKey) => {
-        await remove(companyId, objectKey);
+      const deletion = vi.spyOn(storage, "deleteObject").mockImplementationOnce(async (companyId, objectKey, ifMatch) => {
+        await remove(companyId, objectKey, ifMatch);
         throw new Error("fixture: interrupted after deletion");
       });
       try {

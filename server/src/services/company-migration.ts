@@ -3,7 +3,7 @@ import type { CompanyPortabilityExport } from "@myrmidon/shared";
 import type { Db } from "@myrmidon/db";
 import { activityLog, agents, assets, companies, companyLogos, companyMemberships, companySecretBindings, companySkills, companyTransferRuns, documentRevisions, documents, folders, issueAttachments, issueComments, issueDocuments, issueInboxArchives, issueLabels, issueRelations, issues, issueWorkProducts, labels, principalPermissionGrants, projects, projectWorkspaces, routineDocuments, routineRevisions, routines, routineTriggers, userSecretDeclarations } from "@myrmidon/db";
 import { and, eq, getTableColumns, getTableName, inArray, sql } from "drizzle-orm";
-import { conflict, notFound, unprocessable } from "../errors.js";
+import { HttpError, conflict, notFound, unprocessable } from "../errors.js";
 import { matchesJournaledMigrationRows, archiveJournaledMigrationCompany, countJournaledMigrationEntities } from "./company-migration-provenance.js";
 import type { StorageService } from "../storage/types.js";
 import { companySkillService } from "./company-skills.js";
@@ -106,6 +106,7 @@ export async function recordMigrationAsset(
     const ownedRun = and(
       applyingDestination(runId, companyId),
       sql`${companyTransferRuns.completedParts} @> ${JSON.stringify([data.objectKey])}::jsonb`,
+      sql`${companyTransferRuns.containerRef}->'storageDigests'->>${data.objectKey} = ${data.sha256}`,
       sql`not (coalesce(${companyTransferRuns.containerRef}->'assetProvenance', '{}'::jsonb) ? ${data.objectKey})`,
     );
     const [claim] = await tx.select({ id: companyTransferRuns.id })
@@ -503,6 +504,24 @@ export async function createMigrationRoutine(
   });
 }
 
+async function verifyMigrationObject(storage: StorageService | undefined, companyId: string, objectKey: string, ref: unknown) {
+  if (!storage) throw new Error("Migration storage unavailable");
+  const expected = (ref as { storageDigests?: Record<string, unknown> } | null)?.storageDigests?.[objectKey];
+  let object;
+  try {
+    object = await storage.getObject(companyId, objectKey);
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 404) return null;
+    throw error;
+  }
+  const hash = createHash("sha256");
+  for await (const chunk of object.stream) hash.update(chunk);
+  if (hash.digest("hex") !== expected) throw new Error("Destination storage differs from the migration journal");
+  const ifMatch = storage.provider === "local_disk" ? expected as string : object.etag;
+  if (!ifMatch) throw new Error("Migration object identity unavailable");
+  return { storage, ifMatch };
+}
+
 // Storage recovery is retryable after transactional database cleanup.
 export async function recoverMigrationStorage(db: Db, storage: StorageService | undefined, sourceCompanyId: string, runId: string, alreadyClaimed = false) {
   const ledger = companyTransferRunService;
@@ -533,8 +552,8 @@ export async function recoverMigrationStorage(db: Db, storage: StorageService | 
           throw new Error("Migration storage acknowledgement rejected");
         }
         if (resource.kind === "object") {
-          if (!storage) throw new Error("Migration storage unavailable");
-          await storage.deleteObject(destinationId, resource.objectKey);
+          const verified = await verifyMigrationObject(storage, destinationId, resource.objectKey, claimed.containerRef);
+          if (verified) await verified.storage.deleteObject(destinationId, resource.objectKey, verified.ifMatch);
         } else if (resource.kind === "managed_file") {
           await removeJournaledMigrationFile(destinationId, resource.directory, resource.relativePath, resource.sha256, resource.identity, resource.stagingId);
         }
@@ -563,8 +582,8 @@ export async function rollbackCompanyMigration(db: Db, storage: StorageService |
       if (!claimed || claimed.companyId !== companyId || !await matchesJournaledMigrationRows(tx, companyId, claimed.containerRef)) {
         throw new Error("Destination differs from the migration journal");
       }
-      // A missing file may never have been published. A changed file must not
-      // lose its owning database rows when we archive the destination.
+      // Missing resources may never have been published. Changed resources
+      // must not lose their owning database rows when we archive the destination.
       for (const part of claimed.completedParts) {
         const resource = parseMigrationResource(companyId, part);
         if (!resource || (resource.kind === "managed_file" && !await matchesJournaledMigrationFile(
@@ -572,6 +591,7 @@ export async function rollbackCompanyMigration(db: Db, storage: StorageService |
         ))) {
           throw new Error("Destination storage differs from the migration journal");
         }
+        if (resource.kind === "object") await verifyMigrationObject(storage, companyId, resource.objectKey, claimed.containerRef);
       }
       await archiveJournaledMigrationCompany(tx, companyId);
       if (!await ledger.markMigrationDatabaseCleanupComplete(tx, runId, companyId)) throw new Error("Migration archival was not journaled");
@@ -717,8 +737,14 @@ async function claimMigrationAtDestinationCheckpoint(
       ));
       if (!owner) throw conflict("Migration retry must preserve the provisioned owner.", { runId });
       try {
-        // Keep every reservation until all deletes succeed; a retry can repeat them.
-        for (const key of orphanObjects) await storage.deleteObject(companyId, key);
+        // Verify the whole batch before removing any object; verify identity
+        // again at deletion. Missing objects are safe to acknowledge on retry.
+        const checked = await Promise.all([...orphanObjects].map(async (key) => ({
+          key, verified: await verifyMigrationObject(storage, companyId, key, claim.provenance),
+        })));
+        for (const { key, verified } of checked) {
+          if (verified) await verified.storage.deleteObject(companyId, key, verified.ifMatch);
+        }
         const [cleared] = await tx.update(companyTransferRuns).set({ completedParts: claim.parts.filter((part) => !orphanObjects.has(part)) })
           .where(applyingDestination(runId, companyId)).returning({ id: companyTransferRuns.id });
         if (!cleared) throw new Error("Migration storage reservations were not cleared");

@@ -5457,7 +5457,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const migrationRunId = options?.transferRunId;
     const destinationCompanyId = targetCompany.id;
     const migrationStorageReservation = migrationRunId
-      ? (objectKey: string) => companyTransferRunService.reserveMigrationObject(db, migrationRunId, destinationCompanyId, objectKey)
+      ? (objectKey: string, sha256: string) => companyTransferRunService.reserveMigrationObject(db, migrationRunId, destinationCompanyId, objectKey, sha256)
       : undefined;
 
     const importedAgentEnvSlugs = new Set(

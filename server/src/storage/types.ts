@@ -41,7 +41,7 @@ export interface StorageProvider {
   putObject(input: PutObjectInput): Promise<void>;
   getObject(input: GetObjectInput): Promise<GetObjectResult>;
   headObject(input: GetObjectInput): Promise<HeadObjectResult>;
-  deleteObject(input: GetObjectInput): Promise<void>;
+  deleteObject(input: GetObjectInput & { ifMatch?: string }): Promise<void>;
 }
 
 export interface PutFileInput {
@@ -50,7 +50,7 @@ export interface PutFileInput {
   originalFilename: string | null;
   contentType: string;
   body: Buffer;
-  beforeWrite?: (objectKey: string) => Promise<void>;
+  beforeWrite?: (objectKey: string, sha256: string) => Promise<void>;
 }
 
 export interface PutFileResult {
@@ -67,5 +67,5 @@ export interface StorageService {
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range">): Promise<GetObjectResult>;
   headObject(companyId: string, objectKey: string): Promise<HeadObjectResult>;
-  deleteObject(companyId: string, objectKey: string): Promise<void>;
+  deleteObject(companyId: string, objectKey: string, ifMatch?: string): Promise<void>;
 }

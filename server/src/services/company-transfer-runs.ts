@@ -222,9 +222,10 @@ export function parseMigrationResource(companyId: string, part: string):
     : null;
 }
 
-async function reserveMigrationResource(db: Db, runId: string, companyId: string, part: string): Promise<void> {
+async function reserveMigrationResource(db: Db, runId: string, companyId: string, part: string, sha256?: string): Promise<void> {
   const partJson = JSON.stringify([part]);
   const updated = await db.update(companyTransferRuns).set({
+    ...(sha256 ? { containerRef: sql`${companyTransferRuns.containerRef} || jsonb_build_object('storageDigests', coalesce(${companyTransferRuns.containerRef}->'storageDigests', '{}'::jsonb) || ${JSON.stringify({ [part]: sha256 })}::jsonb)` } : {}),
     completedParts: sql`case when ${companyTransferRuns.completedParts} @> ${partJson}::jsonb then ${companyTransferRuns.completedParts} else ${companyTransferRuns.completedParts} || ${partJson}::jsonb end`,
     updatedAt: new Date(),
   }).where(and(
@@ -237,6 +238,7 @@ async function reserveMigrationResource(db: Db, runId: string, companyId: string
     sql`nullif(${companyTransferRuns.containerRef}->>'sourceCompanyId', '') is not null`,
     sql`${companyTransferRuns.containerRef}->>'sourceCompanyId' <> ${companyId}`,
     sql`${companyTransferRuns.containerRef}->>'destinationCompanyId' = ${companyId}`,
+    sha256 ? sql`coalesce(${companyTransferRuns.containerRef}->'storageDigests'->>${part}, ${sha256}) = ${sha256}` : undefined,
   )).returning({ id: companyTransferRuns.id });
   if (updated.length !== 1) throw new Error("Migration resource reservation rejected");
 }
@@ -544,11 +546,11 @@ export const companyTransferRunService = {
 
   // Persist the generated key before writing bytes, so even an interrupted
   // put can later be cleaned up. Only the owning active migration may append.
-  async reserveMigrationObject(db: Db, runId: string, companyId: string, objectKey: string): Promise<void> {
-    if (parseMigrationResource(companyId, objectKey)?.kind !== "object") {
-      throw new Error("Invalid migration object key");
+  async reserveMigrationObject(db: Db, runId: string, companyId: string, objectKey: string, sha256: string): Promise<void> {
+    if (parseMigrationResource(companyId, objectKey)?.kind !== "object" || !/^[a-f0-9]{64}$/.test(sha256)) {
+      throw new Error("Invalid migration object reservation");
     }
-    await reserveMigrationResource(db, runId, companyId, objectKey);
+    await reserveMigrationResource(db, runId, companyId, objectKey, sha256);
   },
 
   async reserveMigrationManagedDirectory(db: Db, runId: string, companyId: string, directory: MigrationManagedDirectory): Promise<void> {

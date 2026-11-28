@@ -1,7 +1,8 @@
-import { createReadStream, promises as fs } from "node:fs";
+import { createHash } from "node:crypto";
+import { constants, createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
 import type { StorageProvider, GetObjectResult, HeadObjectResult } from "./types.js";
-import { notFound, badRequest } from "../errors.js";
+import { notFound, badRequest, conflict } from "../errors.js";
 
 function normalizeObjectKey(objectKey: string): string {
   const normalized = objectKey.replace(/\\/g, "/").trim();
@@ -97,6 +98,24 @@ export function createLocalDiskStorageProvider(baseDir: string): StorageProvider
     async deleteObject(input): Promise<void> {
       const filePath = resolveWithin(root, input.objectKey);
       try {
+        if (input.ifMatch !== undefined) {
+          const handle = await fs.open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+          try {
+            const before = await handle.stat({ bigint: true });
+            if (!before.isFile()) throw conflict("Storage object changed");
+            const hash = createHash("sha256");
+            for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk);
+            const current = await fs.lstat(filePath, { bigint: true });
+            if (hash.digest("hex") !== input.ifMatch || current.dev !== before.dev || current.ino !== before.ino
+              || current.size !== before.size || current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs) {
+              throw conflict("Storage object changed");
+            }
+            await fs.unlink(filePath);
+          } finally {
+            await handle.close();
+          }
+          return;
+        }
         await fs.unlink(filePath);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
