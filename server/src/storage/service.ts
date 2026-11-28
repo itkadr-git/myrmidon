@@ -128,6 +128,13 @@ export function createStorageService(provider: StorageProvider): StorageService 
       return provider.headObject({ objectKey });
     },
 
+    ...(provider.verifyMigrationObject ? {
+      async verifyMigrationObject(companyId: string, objectKey: string, sha256: string) {
+        ensureCompanyPrefix(companyId, objectKey);
+        return provider.verifyMigrationObject!(objectKey, sha256);
+      },
+    } : {}),
+
     async deleteObject(companyId: string, objectKey: string, ifMatch?: string) {
       ensureCompanyPrefix(companyId, objectKey);
       await provider.deleteObject({ objectKey, ifMatch });

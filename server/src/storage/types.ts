@@ -41,6 +41,9 @@ export interface StorageProvider {
   putObject(input: PutObjectInput): Promise<void>;
   getObject(input: GetObjectInput): Promise<GetObjectResult>;
   headObject(input: GetObjectInput): Promise<HeadObjectResult>;
+  // Report whether a verified publication or private staging needs cleanup;
+  // throw on a provenance mismatch.
+  verifyMigrationObject?(objectKey: string, sha256: string): Promise<boolean>;
   deleteObject(input: GetObjectInput & { ifMatch?: string }): Promise<void>;
 }
 
@@ -67,5 +70,6 @@ export interface StorageService {
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range">): Promise<GetObjectResult>;
   headObject(companyId: string, objectKey: string): Promise<HeadObjectResult>;
+  verifyMigrationObject?(companyId: string, objectKey: string, sha256: string): Promise<boolean>;
   deleteObject(companyId: string, objectKey: string, ifMatch?: string): Promise<void>;
 }

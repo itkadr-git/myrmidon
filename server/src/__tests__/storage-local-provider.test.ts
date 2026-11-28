@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import os from "node:os";
 import path from "node:path";
 import { promises as fs } from "node:fs";
+import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
@@ -72,7 +73,7 @@ describe("local disk storage provider", () => {
     expect((await service.headObject("company-1", reservedKey)).exists).toBe(true);
   });
 
-  it("leaves interrupted reserved writes at the recoverable key only", async () => {
+  it("keeps interrupted reserved writes private and recovers them using the reserved key", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-storage-"));
     tempRoots.push(root);
     const provider = createLocalDiskStorageProvider(root);
@@ -85,8 +86,9 @@ describe("local disk storage provider", () => {
       objectKey, body: interrupted, contentLength: 100,
       contentType: "application/octet-stream", reservedForRecovery: true,
     })).rejects.toThrow("interrupted write");
-    expect(await fs.readdir(path.join(root, "company-1", "assets"))).toEqual(["reserved"]);
-    await provider.deleteObject({ objectKey });
+    expect((await provider.headObject({ objectKey })).exists).toBe(false);
+    expect(await fs.readdir(path.join(root, "company-1", "assets"))).toEqual([".migration-reserved"]);
+    await provider.deleteObject({ objectKey, ifMatch: createHash("sha256").update(Buffer.alloc(100)).digest("hex") });
     expect(await fs.readdir(path.join(root, "company-1", "assets"))).toEqual([]);
   });
 

@@ -106,6 +106,10 @@ so it is not a rollback ID or evidence that apply occurred.
    file is already changed, rollback refuses before archiving; an absent file
    may be an interrupted publication. Reserved storage cleanup
    follows and can be retried with the same confirmed rollback if interrupted.
+   On local disk, reserved uploads stay private until all bytes are written;
+   retry or rollback can remove incomplete staging without deleting a changed
+   published object. Legacy partial files at the public key fail verification
+   and require manual inspection; do not treat them as owned staging.
    Repeating a settled rollback returns `rolled_back` without another cleanup.
    Status reports the destination claim, committed creation counts, separate
    database and storage rollback checkpoints, and an ordered `history` of

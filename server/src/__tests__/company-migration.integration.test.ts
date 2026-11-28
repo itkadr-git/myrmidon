@@ -19,6 +19,7 @@ import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } fro
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
 
 async function approveMigrationFixture<T extends { dryRun: boolean; apply: boolean; confirm: string }>(
   app: ReturnType<typeof express>, endpoint: string, payload: T,
@@ -2645,6 +2646,78 @@ describe("company migration dry run", () => {
     }
     expect((await storage.headObject(source!.id, original.objectKey)).exists).toBe(true);
     expect((await db.select().from(assets)).some((entry) => entry.id === asset!.id)).toBe(true);
+  });
+
+  it.each(["rollback", "retry"] as const)("recovers a short local logo write after restart via %s", async (recovery) => {
+    const [source] = await db.insert(companies).values({
+      name: `Short write source ${recovery}`, issuePrefix: recovery === "rollback" ? "SWB" : "SWR",
+    }).returning();
+    const provider = createLocalDiskStorageProvider(root);
+    const body = Buffer.from("complete source logo");
+    const original = await createStorageService(provider).putFile({
+      companyId: source!.id, namespace: "assets/companies", originalFilename: "logo.png",
+      contentType: "image/png", body,
+    });
+    const [asset] = await db.insert(assets).values({ companyId: source!.id, ...original }).returning();
+    await db.insert(companyLogos).values({ companyId: source!.id, assetId: asset!.id });
+    const makeApp = (storage: ReturnType<typeof createStorageService>) => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", userId: "local-board", source: "local_implicit", companyIds: [source!.id], isInstanceAdmin: false };
+        next();
+      });
+      app.use("/api/companies", companyRoutes(db, storage));
+      app.use(errorHandler);
+      return app;
+    };
+    const app = makeApp(createStorageService(provider));
+    const endpoint = `/api/companies/${source!.id}/migrations`;
+    const confirmed = await approveMigrationFixture(app, endpoint, {
+      target: { mode: "new_company", newCompanyName: `Short write destination ${recovery}` },
+      dryRun: false, apply: true, confirm: "approved fixture only",
+    });
+    const put = provider.putObject.bind(provider);
+    vi.spyOn(provider, "putObject").mockImplementationOnce(async (input) => {
+      expect(input.reservedForRecovery).toBe(true);
+      await put({ ...input, body: Readable.from((async function* () {
+        yield body.subarray(0, 5);
+        throw new Error("fixture: interrupted write");
+      })()) });
+    });
+    const failed = await request(app).post(endpoint).send(confirmed).expect(409);
+    const runId = failed.body.details.runId as string;
+    const checkpoint = await companyTransferRunService.getRun(db, runId);
+    expect(checkpoint).toMatchObject({ status: "failed", completedParts: [expect.any(String)] });
+    const key = checkpoint!.completedParts[0]!;
+    expect(checkpoint?.containerRef).toMatchObject({ storageDigests: { [key]: original.sha256 } });
+    const finalPath = path.join(root, key);
+    const staging = path.join(path.dirname(finalPath), `.migration-${path.basename(finalPath)}`, "upload");
+    await expect(readFile(finalPath)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(staging)).toEqual(body.subarray(0, 5));
+
+    const restarted = makeApp(createStorageService(createLocalDiskStorageProvider(root)));
+    const recover = () => recovery === "rollback"
+      ? request(restarted).post(`${endpoint}/${runId}/rollback`).send({ confirm: "recover fixture" })
+      : request(restarted).post(endpoint).send(confirmed);
+    // Even matching bytes at the public key do not own the interrupted upload.
+    const replacement = recovery === "rollback" ? body : Buffer.from("independent replacement");
+    await writeFile(finalPath, replacement);
+    await recover().expect(409);
+    expect(await readFile(finalPath)).toEqual(replacement);
+    expect(await companyTransferRunService.getRun(db, runId)).toEqual(checkpoint);
+    const preservedPath = `${finalPath}.preserved`;
+    await rename(finalPath, preservedPath);
+    const recovered = await recover().expect(200);
+    expect(recovered.body).toMatchObject({ runId, status: recovery === "rollback" ? "rolled_back" : "completed" });
+    await expect(readFile(staging)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(preservedPath)).toEqual(replacement);
+    expect(await readFile(path.join(root, original.objectKey))).toEqual(body);
+    await expect(readFile(finalPath)).rejects.toMatchObject({ code: "ENOENT" });
+    const [destination] = await db.select().from(companies).where(eq(companies.id, checkpoint!.companyId!));
+    expect(destination).toBeDefined();
+    expect(destination?.status === "archived").toBe(recovery === "rollback");
+    expect(await db.select().from(assets).where(eq(assets.companyId, checkpoint!.companyId!))).toHaveLength(recovery === "rollback" ? 0 : 1);
   });
 
   it("resumes the same apply after a reserved logo upload fails before its database record", async () => {

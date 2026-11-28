@@ -507,6 +507,10 @@ export async function createMigrationRoutine(
 async function verifyMigrationObject(storage: StorageService | undefined, companyId: string, objectKey: string, ref: unknown) {
   if (!storage) throw new Error("Migration storage unavailable");
   const expected = (ref as { storageDigests?: Record<string, unknown> } | null)?.storageDigests?.[objectKey];
+  if (storage.verifyMigrationObject && typeof expected === "string") {
+    // A missing published file may still have an incomplete staged upload.
+    return await storage.verifyMigrationObject(companyId, objectKey, expected) ? { storage, ifMatch: expected } : null;
+  }
   let object;
   try {
     object = await storage.getObject(companyId, objectKey);
