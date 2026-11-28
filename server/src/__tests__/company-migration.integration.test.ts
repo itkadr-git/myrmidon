@@ -20,6 +20,22 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
+async function approveMigrationFixture<T extends { dryRun: boolean; apply: boolean; confirm: string }>(
+  app: ReturnType<typeof express>, endpoint: string, payload: T,
+) {
+  const { dryRun: _dryRun, apply: _apply, confirm: _confirm, ...scope } = payload;
+  const preview = await request(app).post(endpoint).send(scope);
+  expect(preview.status, JSON.stringify(preview.body)).toBe(200);
+  expect(preview.body.runKey).toMatch(/^[a-f0-9]{64}$/);
+  return { ...payload, runKey: preview.body.runKey as string };
+}
+
+async function sendConfirmedMigration<T extends { dryRun: boolean; apply: boolean; confirm: string }>(
+  app: ReturnType<typeof express>, endpoint: string, payload: T,
+) {
+  return request(app).post(endpoint).send(await approveMigrationFixture(app, endpoint, payload));
+}
+
 describe("company migration dry run", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
@@ -267,9 +283,24 @@ describe("company migration dry run", () => {
     const second = await request(app).post(endpoint).send(payload);
     expect(second.status).toBe(200);
     expect(second.body.runKey).not.toBe(first.body.runKey);
+    const before = {
+      companies: await db.select().from(companies),
+      runs: await db.select().from(companyTransferRuns),
+      audit: await db.select().from(activityLog),
+      files: await readdir(root, { recursive: true }),
+    };
+    const confirmed = { ...payload, dryRun: false, apply: true, confirm: "approved fixture" };
+    expect((await request(app).post(endpoint).send(confirmed)).status).toBe(400);
+    const stale = await request(app).post(endpoint).send({ ...confirmed, runKey: first.body.runKey });
+    expect(stale.status, JSON.stringify(stale.body)).toBe(409);
+    expect(await db.select().from(companies)).toEqual(before.companies);
+    expect(await db.select().from(companyTransferRuns)).toEqual(before.runs);
+    expect(await db.select().from(activityLog)).toEqual(before.audit);
+    expect(await readdir(root, { recursive: true })).toEqual(before.files);
     const third = await request(app).post(endpoint).send(payload);
     expect(third.status).toBe(200);
     expect(third.body.runKey).toBe(second.body.runKey);
+    expect((await request(app).post(endpoint).send({ ...confirmed, runKey: third.body.runKey })).status).toBe(200);
   });
 
   it("reports secret bindings without revealing source environment values", async () => {
@@ -493,7 +524,7 @@ describe("company migration dry run", () => {
     expect(preview.body.counts.agents).toBe(expected.length);
     expect(preview.body.plannedCounts.agents).toBe(expected.length);
     expect(preview.body.createdCounts).toBeUndefined();
-    const confirmed = { ...input, dryRun: false, apply: true, confirm: "exercise collision policy" };
+    const confirmed = { ...input, dryRun: false, apply: true, confirm: "exercise collision policy", runKey: preview.body.runKey };
     const applied = await request(app).post(endpoint).send(confirmed);
     expect(applied.status, JSON.stringify(applied.body)).toBe(200);
     expect(applied.body.sourceCounts).toEqual(preview.body.sourceCounts);
@@ -539,7 +570,7 @@ describe("company migration dry run", () => {
     const preview = await request(app).post(endpoint).send(input);
     expect(preview.status).toBe(200);
     expect(preview.body.validation.errors).toContain("An agent would lose its reportsTo link because its manager is skipped.");
-    const applied = await request(app).post(endpoint).send({ ...input, dryRun: false, apply: true, confirm: "exercise collision policy" });
+    const applied = await sendConfirmedMigration(app, endpoint, { ...input, dryRun: false, apply: true, confirm: "exercise collision policy" });
     expect(applied.status).toBe(422);
     expect(await db.select().from(companies)).toEqual(before.companies);
     expect(await db.select().from(companyTransferRuns)).toEqual(before.runs);
@@ -592,7 +623,7 @@ describe("company migration dry run", () => {
     expect(preview.body.sourceCounts[entity]).toBe(workers.length);
     expect(preview.body.plannedCounts[entity]).toBe(workers.length);
     expect(preview.body.validation.errors).toContain(error);
-    const applied = await request(app).post(endpoint).send({ ...input, dryRun: false, apply: true, confirm: "exercise collision policy" });
+    const applied = await sendConfirmedMigration(app, endpoint, { ...input, dryRun: false, apply: true, confirm: "exercise collision policy" });
     expect(applied.status, JSON.stringify(applied.body)).toBe(422);
     expect(await db.select().from(companies)).toEqual(before.companies);
     expect(await db.select().from(companyTransferRuns)).toEqual(before.runs);
@@ -611,10 +642,10 @@ describe("company migration dry run", () => {
     });
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
-    const payload = {
+    const payload = await approveMigrationFixture(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Apply retry destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
-    };
+    });
     const endpoint = `/api/companies/${source!.id}/migrations`;
     const first = await request(app).post(endpoint).send(payload);
     expect(first.status).toBe(200);
@@ -641,7 +672,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
     const endpoint = `/api/companies/${source!.id}/migrations`;
-    const applied = await request(app).post(endpoint).send({
+    const applied = await sendConfirmedMigration(app, endpoint, {
       target: { mode: "new_company", newCompanyName: "Rollback destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
     });
@@ -671,7 +702,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
     const endpoint = `/api/companies/${source!.id}/migrations`;
-    const applied = await request(app).post(endpoint).send({
+    const applied = await sendConfirmedMigration(app, endpoint, {
       target: { mode: "new_company", newCompanyName: "Concurrent rollback destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
     });
@@ -743,7 +774,7 @@ describe("company migration dry run", () => {
 
     const visible = await request(app).get(`/api/companies/${source!.id}/migrations/${run!.id}`);
     expect(visible.status).toBe(200);
-    expect(visible.body).toEqual({ runId: run!.id, status: "failed", steps: { destinationClaimed: false, createdCounts: { agents: 0, projects: 0, issues: 0, skills: 0 }, databaseRollback: "not_completed", storageRollback: "not_started" } });
+    expect(visible.body).toEqual({ runId: run!.id, status: "failed", history: [], steps: { destinationClaimed: false, createdCounts: { agents: 0, projects: 0, issues: 0, skills: 0 }, databaseRollback: "not_completed", storageRollback: "not_started" } });
     expect(JSON.stringify(visible.body)).not.toContain("private-status");
     const crossCompany = await request(app).get(`/api/companies/${other!.id}/migrations/${run!.id}`);
     expect(crossCompany.status).toBe(404);
@@ -2010,7 +2041,7 @@ describe("company migration dry run", () => {
     await db.execute(sql`alter table company_memberships add constraint migration_fixture_failure check (principal_id <> 'local-board') not valid`);
     let failedRunId: string | undefined;
     try {
-      const response = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+      const response = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
         target: { mode: "new_company", newCompanyName: "Interrupted destination" },
         dryRun: false, apply: true, confirm: "approved pilot",
       });
@@ -2038,7 +2069,7 @@ describe("company migration dry run", () => {
     const remaining = await db.select().from(companies);
     expect(remaining.some((company) => company.id === source!.id)).toBe(true);
     expect(remaining.find((company) => company.id === destination!.id)?.status).toBe("archived");
-    const retry = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const retry = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Interrupted destination" },
       dryRun: false, apply: true, confirm: "approved retry after rollback",
     });
@@ -2060,7 +2091,7 @@ describe("company migration dry run", () => {
     });
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
-    const apply = () => request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const apply = () => sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Resume destination" },
       dryRun: false, apply: true, confirm: "approved fixture",
     });
@@ -2123,7 +2154,7 @@ describe("company migration dry run", () => {
     expect(owner?.principalId).toBe("local-board");
     expect(await ledger.recoverStrandedApplyingRuns(db)).toContain(run.id);
 
-    const payload = { target, dryRun: false, apply: true, confirm: "resume approved fixture" };
+    const payload = { target, dryRun: false, apply: true, confirm: "resume approved fixture", runKey: preview.body.runKey };
     const resumed = await request(app).post(endpoint).send(payload);
     expect(resumed.status, JSON.stringify(resumed.body)).toBe(200);
     expect(resumed.body).toMatchObject({ runId: run.id, status: "completed", createdCounts: { agents: 1 } });
@@ -2149,7 +2180,7 @@ describe("company migration dry run", () => {
     app.use(errorHandler);
 
     await db.execute(sql`alter table projects add constraint migration_fixture_failure check (name <> 'Partial import project') not valid`);
-    const apply = () => request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const apply = () => sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Partial import destination" },
       export: { include: { projects: true } },
       dryRun: false, apply: true, confirm: "approved pilot",
@@ -2271,7 +2302,7 @@ describe("company migration dry run", () => {
     });
     app.use("/api/companies", companyRoutes(db, storage));
     app.use(errorHandler);
-    const apply = async () => request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const apply = async () => sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Project recovery destination" },
       export: { include: { company: true, projects: true, issues: true } },
       dryRun: false, apply: true, confirm: "approved fixture",
@@ -2389,7 +2420,7 @@ describe("company migration dry run", () => {
     });
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
-    const apply = async () => request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const apply = async () => sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Agent checkpoint destination" },
       export: { include: { projects: true, skills: true } },
       dryRun: false, apply: true, confirm: "approved fixture",
@@ -2479,7 +2510,7 @@ describe("company migration dry run", () => {
     await db.execute(sql`alter table projects add constraint migration_fixture_failure check (name <> 'Logo recovery project') not valid`);
     const putFile = vi.spyOn(storage, "putFile");
     try {
-      const response = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+      const response = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
         target: { mode: "new_company", newCompanyName: "Logo recovery destination" },
         export: { include: { projects: true } },
         dryRun: false, apply: true, confirm: "approved pilot",
@@ -2528,7 +2559,7 @@ describe("company migration dry run", () => {
     const putFile = vi.spyOn(storage, "putFile");
     let failedRunId: string | undefined;
     try {
-      const response = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+      const response = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
         target: { mode: "new_company", newCompanyName: "Orphan logo destination" },
         dryRun: false, apply: true, confirm: "approved pilot",
       });
@@ -2549,6 +2580,7 @@ describe("company migration dry run", () => {
     expect(await db.select().from(assets).where(eq(assets.companyId, destination!.id))).toEqual([]);
     expect((await storage.headObject(destination!.id, uploaded.objectKey)).exists).toBe(true);
     const rollbackUrl = `/api/companies/${source!.id}/migrations/${run!.id}/rollback`;
+    const statusUrl = `/api/companies/${source!.id}/migrations/${run!.id}`;
     const rollBack = () => request(app).post(rollbackUrl).send({ confirm: "recover orphan logo" });
     const deleteObject = storage.deleteObject.bind(storage);
     const interruptedDelete = vi.spyOn(storage, "deleteObject").mockImplementationOnce(async (companyId, objectKey) => {
@@ -2573,6 +2605,12 @@ describe("company migration dry run", () => {
     expect((await db.select().from(companies).where(eq(companies.id, destination!.id)))[0]?.status).toBe("archived");
     expect((await storage.headObject(destination!.id, uploaded.objectKey)).exists).toBe(false);
     const settled = await companyTransferRunService.getRun(db, run!.id);
+    const status = await request(app).get(statusUrl).expect(200);
+    expect(status.body.history).toEqual([
+      "apply:started", "destination:committed", "owner:committed", "apply:failed",
+      "rollback:started", "rollback:database_cleaned", "rollback:failed",
+      "rollback:started", "rollback:completed",
+    ]);
     const deletionAfterSettlement = vi.spyOn(storage, "deleteObject");
     try {
       const replay = await rollBack();
@@ -2606,7 +2644,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, storage));
     app.use(errorHandler);
 
-    const apply = () => request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const apply = () => sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Logo resume destination" },
       dryRun: false, apply: true, confirm: "approved pilot fixture",
     });
@@ -2663,7 +2701,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const applied = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const applied = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Rollback destination" },
       dryRun: false,
       apply: true,
@@ -2700,7 +2738,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const applied = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const applied = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Rollback company change destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
     });
@@ -2731,7 +2769,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const applied = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const applied = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Rollback ownership destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
     });
@@ -2760,7 +2798,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const applied = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const applied = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Rollback ACL ownership destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
     });
@@ -2798,7 +2836,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const applied = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const applied = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Rollback task ownership destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
     });
@@ -2830,7 +2868,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const applied = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const applied = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Rollback project ownership destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
     });
@@ -2863,7 +2901,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, storage));
     app.use(errorHandler);
 
-    const applied = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const applied = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Rollback asset ownership destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
     });
@@ -2901,7 +2939,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const applied = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const applied = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Modified rollback destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
     });
@@ -2934,7 +2972,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const applied = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const applied = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Modified issue destination" },
       export: { include: { issues: true } },
       dryRun: false, apply: true, confirm: "approved pilot",
@@ -2968,7 +3006,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const applied = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const applied = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Modified project destination" },
       export: { include: { projects: true } },
       dryRun: false, apply: true, confirm: "approved pilot",
@@ -3002,7 +3040,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const applied = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const applied = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Scoped rollback destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
     });
@@ -3032,7 +3070,7 @@ describe("company migration dry run", () => {
 
     const result = await request(app).get(`/api/companies/${source!.id}/migrations/${run!.id}`);
     expect(result.status).toBe(200);
-    expect(result.body).toEqual({ runId: run!.id, status: "failed", steps: { destinationClaimed: false, createdCounts: { agents: 0, projects: 0, issues: 0, skills: 0 }, databaseRollback: "not_completed", storageRollback: "not_started" } });
+    expect(result.body).toEqual({ runId: run!.id, status: "failed", history: [], steps: { destinationClaimed: false, createdCounts: { agents: 0, projects: 0, issues: 0, skills: 0 }, databaseRollback: "not_completed", storageRollback: "not_started" } });
     expect((await request(app).get(`/api/companies/${other!.id}/migrations/${run!.id}`)).status).toBe(404);
     expect((await request(app).get(`/api/companies/${source!.id}/migrations/not-a-uuid`)).status).toBe(404);
   });
@@ -3049,7 +3087,7 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const applied = await request(app).post(`/api/companies/${source!.id}/migrations`).send({
+    const applied = await sendConfirmedMigration(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Status destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
     });
@@ -3073,12 +3111,12 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const payload = {
+    const payload = await approveMigrationFixture(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Concurrent destination" },
       dryRun: false,
       apply: true,
       confirm: "approved pilot",
-    };
+    });
     const endpoint = `/api/companies/${source!.id}/migrations`;
     const responses = await Promise.all([
       request(app).post(endpoint).send(payload),
@@ -3107,10 +3145,10 @@ describe("company migration dry run", () => {
     app.use(errorHandler);
 
     const endpoint = `/api/companies/${source!.id}/migrations`;
-    const payload = {
+    const payload = await approveMigrationFixture(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Operator retry destination" },
       dryRun: false, apply: true, confirm: "approved pilot",
-    };
+    });
     const first = await request(app).post(endpoint).send(payload);
     expect(first.status).toBe(200);
     operator = "second-operator";
@@ -3133,12 +3171,12 @@ describe("company migration dry run", () => {
     app.use("/api/companies", companyRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
     app.use(errorHandler);
 
-    const payload = {
+    const payload = await approveMigrationFixture(app, `/api/companies/${source!.id}/migrations`, {
       target: { mode: "new_company", newCompanyName: "Apply destination" },
       dryRun: false,
       apply: true,
       confirm: "approved pilot",
-    };
+    });
     const first = await request(app).post(`/api/companies/${source!.id}/migrations`).send(payload);
     expect(first.status).toBe(200);
     expect(first.body.dryRun).toBe(false);

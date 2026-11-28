@@ -10,7 +10,7 @@ import { companySkillService } from "./company-skills.js";
 import { matchesJournaledMigrationFile, migrationManagedFileWriter, removeJournaledMigrationFile } from "./company-migration-files.js";
 import type { companyPortabilityService } from "./company-portability.js";
 import { MIGRATION_SAFE_PLAN_ERRORS, validateMigrationManifest } from "./company-migration-validation.js";
-import { companyTransferRunService, migrationCompanyFingerprint, migrationRowFingerprint, parseMigrationResource } from "./company-transfer-runs.js";
+import { appendMigrationEvent, companyTransferRunService, migrationCompanyFingerprint, migrationRowFingerprint, parseMigrationResource, readMigrationHistory } from "./company-transfer-runs.js";
 import { migrationRunKey } from "./company-migration-key.js";
 import { grantsForHumanRole } from "./company-member-roles.js";
 import { projectService } from "./projects.js";
@@ -80,7 +80,7 @@ export async function provisionMigrationOwner(db: Db, runId: string, companyId: 
     if (grants.length !== defaults.length) throw new Error("Migration owner grants were not created");
 
     const [saved] = await tx.update(companyTransferRuns).set({
-      containerRef: sql`${companyTransferRuns.containerRef} || jsonb_build_object('ownerProvenance', ${JSON.stringify({ membership, grants })}::jsonb)`,
+      containerRef: appendMigrationEvent("owner:committed", sql`${companyTransferRuns.containerRef} || jsonb_build_object('ownerProvenance', ${JSON.stringify({ membership, grants })}::jsonb)`),
       updatedAt: new Date(),
     }).where(ownedRun).returning({ id: companyTransferRuns.id });
     if (!saved) throw new Error("Migration owner provenance was not recorded");
@@ -144,7 +144,7 @@ export async function recordMigrationAsset(
       ...(sourceAssetId ? { sourceAssetId } : {}),
     } };
     const [saved] = await tx.update(companyTransferRuns).set({
-      containerRef: sql`${companyTransferRuns.containerRef} || jsonb_build_object('assetProvenance', coalesce(${companyTransferRuns.containerRef}->'assetProvenance', '{}'::jsonb) || ${JSON.stringify(provenance)}::jsonb)`,
+      containerRef: appendMigrationEvent("asset:committed", sql`${companyTransferRuns.containerRef} || jsonb_build_object('assetProvenance', coalesce(${companyTransferRuns.containerRef}->'assetProvenance', '{}'::jsonb) || ${JSON.stringify(provenance)}::jsonb)`),
       updatedAt: new Date(),
     }).where(ownedRun).returning({ id: companyTransferRuns.id });
     if (!saved) throw new Error("Migration asset provenance was not recorded");
@@ -194,7 +194,7 @@ export async function createMigrationAgent(
       .from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "agent"), eq(activityLog.entityId, agent.id)));
     const provenance = { [agent.id]: { ...row, sourceSlug, memberships, grants, secretBindings, userSecretDeclarations: declarations, audit } };
     const [saved] = await tx.update(companyTransferRuns).set({
-      containerRef: sql`${companyTransferRuns.containerRef} || jsonb_build_object('agentProvenance', coalesce(${companyTransferRuns.containerRef}->'agentProvenance', '{}'::jsonb) || ${JSON.stringify(provenance)}::jsonb)`,
+      containerRef: appendMigrationEvent("agent:committed", sql`${companyTransferRuns.containerRef} || jsonb_build_object('agentProvenance', coalesce(${companyTransferRuns.containerRef}->'agentProvenance', '{}'::jsonb) || ${JSON.stringify(provenance)}::jsonb)`),
       updatedAt: new Date(),
     }).where(ownedRun).returning({ id: companyTransferRuns.id });
     if (!saved) throw new Error("Migration agent provenance was not recorded");
@@ -222,7 +222,7 @@ export async function linkMigrationAgent(db: Db, runId: string, companyId: strin
       .from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     if (!linked) throw new Error("Migration agent was not found after reporting update");
     const [saved] = await tx.update(companyTransferRuns).set({
-      containerRef: sql`jsonb_set(${companyTransferRuns.containerRef}, array['agentProvenance', ${agentId}::text, 'fingerprint'], to_jsonb(${linked.fingerprint}::text))`,
+      containerRef: appendMigrationEvent("reporting_link:committed", sql`jsonb_set(${companyTransferRuns.containerRef}, array['agentProvenance', ${agentId}::text, 'fingerprint'], to_jsonb(${linked.fingerprint}::text))`),
       updatedAt: new Date(),
     }).where(ownedRun).returning({ id: companyTransferRuns.id });
     if (!saved) throw new Error("Migration agent provenance was not updated");
@@ -274,7 +274,7 @@ export async function createMigrationProject(
       ...(checkpoint ? { sourceSlug: checkpoint.sourceSlug, workspaceRefs } : {}),
     } };
     const [saved] = await tx.update(companyTransferRuns).set({
-      containerRef: sql`${companyTransferRuns.containerRef} || jsonb_build_object('projectProvenance', coalesce(${companyTransferRuns.containerRef}->'projectProvenance', '{}'::jsonb) || ${JSON.stringify(provenance)}::jsonb)`,
+      containerRef: appendMigrationEvent("project:committed", sql`${companyTransferRuns.containerRef} || jsonb_build_object('projectProvenance', coalesce(${companyTransferRuns.containerRef}->'projectProvenance', '{}'::jsonb) || ${JSON.stringify(provenance)}::jsonb)`),
       updatedAt: new Date(),
     }).where(ownedRun).returning({ id: companyTransferRuns.id });
     if (!saved) throw new Error("Migration project provenance was not recorded");
@@ -294,7 +294,7 @@ export async function createMigrationLabel(
     if (!label) throw new Error("Migration label was not created");
     const { fingerprint, ...row } = label;
     const [saved] = await tx.update(companyTransferRuns).set({
-      containerRef: sql`${companyTransferRuns.containerRef} || jsonb_build_object('labelProvenance', coalesce(${companyTransferRuns.containerRef}->'labelProvenance', '{}'::jsonb) || jsonb_build_object(${row.id}::text, ${fingerprint}::text))`,
+      containerRef: appendMigrationEvent("label:committed", sql`${companyTransferRuns.containerRef} || jsonb_build_object('labelProvenance', coalesce(${companyTransferRuns.containerRef}->'labelProvenance', '{}'::jsonb) || jsonb_build_object(${row.id}::text, ${fingerprint}::text))`),
       updatedAt: new Date(),
     }).where(ownedRun).returning({ id: companyTransferRuns.id });
     if (!saved) throw new Error("Migration label provenance was not recorded");
@@ -376,7 +376,7 @@ export async function createMigrationIssues(db: Db, runId: string, companyId: st
         .from(issueRelations).where(and(eq(issueRelations.companyId, companyId), inArray(issueRelations.issueId, issueIds))),
     };
     const [saved] = await tx.update(companyTransferRuns).set({
-      containerRef: sql`${companyTransferRuns.containerRef} || jsonb_build_object('issueProvenance', ${JSON.stringify(provenance)}::jsonb)`,
+      containerRef: appendMigrationEvent("issues:committed", sql`${companyTransferRuns.containerRef} || jsonb_build_object('issueProvenance', ${JSON.stringify(provenance)}::jsonb)`),
       updatedAt: new Date(),
     }).where(ownedRun).returning({ id: companyTransferRuns.id });
     if (!saved) throw new Error("Migration issue provenance was not recorded");
@@ -394,6 +394,7 @@ export async function getMigrationStatus(db: Db, sourceCompanyId: string, runId:
   return {
     runId: run.id,
     status: run.status,
+    history: readMigrationHistory(ref),
     steps: {
       destinationClaimed,
       createdCounts: countJournaledMigrationEntities(ref),
@@ -437,7 +438,7 @@ export async function importMigrationSkills(db: Db, runId: string, companyId: st
     }
     const provenance = { skills, folders: skillFolders, refs: [...refs] };
     const [saved] = await tx.update(companyTransferRuns).set({
-      containerRef: sql`${companyTransferRuns.containerRef} || jsonb_build_object('skillProvenance', ${JSON.stringify(provenance)}::jsonb)`,
+      containerRef: appendMigrationEvent("skills:committed", sql`${companyTransferRuns.containerRef} || jsonb_build_object('skillProvenance', ${JSON.stringify(provenance)}::jsonb)`),
       updatedAt: new Date(),
     }).where(ownedRun).returning({ id: companyTransferRuns.id });
     if (!saved) throw new Error("Migration skill provenance was not recorded");
@@ -494,7 +495,7 @@ export async function createMigrationRoutine(
       .from(documentRevisions).where(and(eq(documentRevisions.companyId, companyId), inArray(documentRevisions.documentId, documentIds)));
     const provenance = { [created.id]: { ...row, triggers, revisions, sourceSlug, documentLinks, descriptionDocuments, descriptionRevisions } };
     const [saved] = await tx.update(companyTransferRuns).set({
-      containerRef: sql`${companyTransferRuns.containerRef} || jsonb_build_object('routineProvenance', coalesce(${companyTransferRuns.containerRef}->'routineProvenance', '{}'::jsonb) || ${JSON.stringify(provenance)}::jsonb)`,
+      containerRef: appendMigrationEvent("routine:committed", sql`${companyTransferRuns.containerRef} || jsonb_build_object('routineProvenance', coalesce(${companyTransferRuns.containerRef}->'routineProvenance', '{}'::jsonb) || ${JSON.stringify(provenance)}::jsonb)`),
       updatedAt: new Date(),
     }).where(ownedRun).returning({ id: companyTransferRuns.id });
     if (!saved) throw new Error("Migration routine provenance was not recorded");
@@ -587,13 +588,13 @@ async function claimMigrationAtDestinationCheckpoint(
 ) {
   return db.transaction(async (tx) => {
     // Win the same ledger lock as rollback before checking the live destination.
-    const [claim] = await tx.update(companyTransferRuns).set({ status: "applying", error: null, finishedAt: null, updatedAt: new Date() })
+    const [claim] = await tx.update(companyTransferRuns).set({ containerRef: appendMigrationEvent("apply:resumed"), status: "applying", error: null, finishedAt: null, updatedAt: new Date() })
       .where(and(
         eq(companyTransferRuns.id, runId), eq(companyTransferRuns.companyId, companyId),
         eq(companyTransferRuns.direction, "import"), eq(companyTransferRuns.status, "failed"),
         eq(companyTransferRuns.actorKey, `company_migration:${sourceCompanyId}`),
         sql`${companyTransferRuns.containerRef}->>'sourceCompanyId' = ${sourceCompanyId}`,
-        sql`${companyTransferRuns.containerRef} - array['kind', 'sourceCompanyId', 'destinationClaimed', 'destinationCompanyId', 'initialCompanyFingerprint', 'ownerProvenance', 'skillProvenance', 'agentProvenance', 'projectProvenance', 'labelProvenance', 'assetProvenance', 'routineProvenance', 'issueProvenance']::text[] = '{}'::jsonb`,
+        sql`${companyTransferRuns.containerRef} - array['kind', 'history', 'sourceCompanyId', 'destinationClaimed', 'destinationCompanyId', 'initialCompanyFingerprint', 'ownerProvenance', 'skillProvenance', 'agentProvenance', 'projectProvenance', 'labelProvenance', 'assetProvenance', 'routineProvenance', 'issueProvenance']::text[] = '{}'::jsonb`,
       )).returning({ provenance: companyTransferRuns.containerRef, parts: companyTransferRuns.completedParts });
     if (!claim) return null;
     if (!Array.isArray(claim.parts)) throw conflict("Migration requires rollback.", { runId });
@@ -816,8 +817,9 @@ export function companyMigrationService(portability: Portability, storage?: Stor
   }
 
   return {
-    async apply(db: Db, companyId: string, input: CompanyPortabilityExport, newCompanyName: string, collisionStrategy: "rename" | "skip" | "replace", actorUserId: string | null) {
+    async apply(db: Db, companyId: string, input: CompanyPortabilityExport, newCompanyName: string, collisionStrategy: "rename" | "skip" | "replace", actorUserId: string | null, approvedRunKey: string) {
       const { exported, report } = await prepare(companyId, input, newCompanyName, collisionStrategy);
+      if (approvedRunKey !== report.runKey) throw conflict("Migration input changed; obtain and approve a new dry-run report.");
       if (report.validation.errorCount > 0) throw unprocessable("Migration validation failed; run a dry-run for the report.");
       if (report.validation.secretBindings.some((binding) => binding.requirement === "required")) {
         throw unprocessable("Migration cannot apply while required secret bindings are unresolved.");

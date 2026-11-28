@@ -2118,7 +2118,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/migrations",
   tags: ["companies"],
   summary: "Preview a company migration or explicitly apply it to a new company",
-  description: "Dry-run is read-only and is the default. Applying requires dryRun: false, apply: true, and a non-empty confirmation.",
+  description: "Dry-run is read-only and is the default. Applying requires dryRun: false, apply: true, a non-empty confirmation and the approved dry-run runKey. A stale key returns 409 without changes.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(z.object({
@@ -2127,6 +2127,7 @@ registry.registerPath({
       dryRun: z.boolean().optional().default(true),
       apply: z.boolean().optional().default(false),
       confirm: z.string().trim().min(1).optional(),
+      runKey: z.string().regex(/^[a-f0-9]{64}$/).optional(),
       collisionStrategy: z.enum(["rename", "skip", "replace"]).optional().default("rename"),
     }).strict()),
   },

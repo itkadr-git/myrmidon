@@ -1133,14 +1133,17 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       dryRun: z.boolean().optional().default(true),
       apply: z.boolean().optional().default(false),
       confirm: z.string().trim().min(1).optional(),
+      runKey: z.string().regex(/^[a-f0-9]{64}$/).optional(),
       collisionStrategy: z.enum(["rename", "skip", "replace"]).optional().default("rename"),
     }).strict().parse(req.body);
     const migration = companyMigrationService(portability, storage);
     const companyId = req.params.companyId as string;
     if (body.apply || !body.dryRun) {
-      if (!body.apply || body.dryRun || !body.confirm) throw badRequest("Apply requires dryRun: false, apply: true and confirmation.");
+      if (!body.apply || body.dryRun || !body.confirm || !body.runKey) {
+        throw badRequest("Apply requires dryRun: false, apply: true, confirmation and the approved dry-run runKey.");
+      }
       res.json(await migration.apply(db, companyId, body.export, body.target.newCompanyName, body.collisionStrategy,
-        req.actor.type === "board" ? req.actor.userId ?? null : null));
+        req.actor.type === "board" ? req.actor.userId ?? null : null, body.runKey));
       return;
     }
     res.json(await migration.dryRun(companyId, body.export, body.target.newCompanyName, body.collisionStrategy));

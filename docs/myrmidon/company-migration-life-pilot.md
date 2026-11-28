@@ -64,8 +64,10 @@ so it is not a rollback ID or evidence that apply occurred.
    including required secret bindings, with their owners.
 3. Confirm the approved source and destination and compare the dry-run report to
    the approved scope. In the window, submit the same request with `dryRun: false`,
-   `apply: true` and a non-empty `confirm` reason. Apply rejects validation errors
-   and unresolved required secret bindings. Record the `runId`, approved scope,
+   `apply: true`, a non-empty `confirm` reason and the `runKey` from the approved
+   dry-run. A stale key returns `409` before writes; review a new dry-run before
+   trying again. Apply rejects validation errors and unresolved required secret
+   bindings. Record the `runId`, approved scope,
    entity counts and outcome, without secret values. On a partial failure the
    conflict response carries `details.runId`; do not confuse it with `runKey`.
 4. Compare apply `createdCounts` with dry-run `plannedCounts`, and review unresolved
@@ -105,8 +107,11 @@ so it is not a rollback ID or evidence that apply occurred.
    may be an interrupted publication. Reserved storage cleanup
    follows and can be retried with the same confirmed rollback if interrupted.
    Repeating a settled rollback returns `rolled_back` without another cleanup.
-   Status reports the destination claim, committed creation counts, and separate
-   database and storage rollback checkpoints. Managed-file cleanup removes only
+   Status reports the destination claim, committed creation counts, separate
+   database and storage rollback checkpoints, and an ordered `history` of
+   operation codes. History includes committed checkpoints and apply/rollback
+   outcomes, not request contents or raw errors; older runs may have no history.
+   Managed-file cleanup removes only
    unchanged journaled files; independent files and directory-only reservations
    from older runs require manual inspection and are not deleted.
    Verify `rolled_back`, the destination's `archived` status, removal of only

@@ -10,6 +10,49 @@ export function migrationRowFingerprint(table: string) {
 
 export const migrationCompanyFingerprint = migrationRowFingerprint("companies");
 
+// Append only fixed operation/outcome codes, in the transaction that records
+// the checkpoint. Never copy exception text, IDs, paths or payloads into it.
+const migrationEventCodes = [
+  "apply:started",
+  "apply:resumed",
+  "apply:failed",
+  "apply:completed",
+  "apply:interrupted",
+  "rollback:started",
+  "rollback:database_cleaned",
+  "rollback:failed",
+  "rollback:completed",
+  "rollback:interrupted",
+  "destination:committed",
+  "owner:committed",
+  "asset:committed",
+  "agent:committed",
+  "reporting_link:committed",
+  "project:committed",
+  "label:committed",
+  "issues:committed",
+  "skills:committed",
+  "routine:committed",
+] as const;
+type MigrationEventCode = typeof migrationEventCodes[number];
+
+export function appendMigrationEvent(event: MigrationEventCode, ref = sql`${companyTransferRuns.containerRef}`) {
+  return sql`${ref} || jsonb_build_object('history',
+    coalesce(${companyTransferRuns.containerRef}->'history', '[]'::jsonb) || jsonb_build_array(${event}::text))`;
+}
+
+export function readMigrationHistory(ref: Record<string, unknown>) {
+  const allowed: ReadonlySet<unknown> = new Set(migrationEventCodes);
+  return Array.isArray(ref.history)
+    ? ref.history.filter((event): event is MigrationEventCode => allowed.has(event))
+    : [];
+}
+
+function appendTransferEvent(event: MigrationEventCode) {
+  return sql`case when ${companyTransferRuns.containerRef}->>'kind' = 'company_migration'
+    then ${appendMigrationEvent(event)} else ${companyTransferRuns.containerRef} end`;
+}
+
 // Durable run ledger for chunked company transfers. A run tracks one export
 // publish or import apply of a transfer container. Progress is recorded per
 // container part (chunk or blob name) as each part finishes processing and
@@ -347,7 +390,7 @@ export const companyTransferRunService = {
   async claimApply(db: Db, runId: string): Promise<boolean> {
     const claimed = await db
       .update(companyTransferRuns)
-      .set({ status: "applying", error: null, updatedAt: new Date() })
+      .set({ containerRef: appendTransferEvent("apply:started"), status: "applying", error: null, updatedAt: new Date() })
       .where(
         and(
           eq(companyTransferRuns.id, runId),
@@ -370,7 +413,7 @@ export const companyTransferRunService = {
     options?: { cleanedDestinationId: string },
   ): Promise<boolean> {
     const claimed = await db.update(companyTransferRuns)
-      .set({ status: "rolling_back", updatedAt: new Date() })
+      .set({ containerRef: appendTransferEvent("rollback:started"), status: "rolling_back", updatedAt: new Date() })
       .where(and(
         eq(companyTransferRuns.id, runId),
         eq(companyTransferRuns.direction, "import"),
@@ -396,7 +439,7 @@ export const companyTransferRunService = {
   // Called inside the same transaction as provenance verification and archival.
   async markMigrationDatabaseCleanupComplete(db: Pick<Db, "update">, runId: string, companyId: string): Promise<boolean> {
     const updated = await db.update(companyTransferRuns).set({
-      containerRef: sql`${companyTransferRuns.containerRef} || '{"destinationArchived":true}'::jsonb`,
+      containerRef: appendMigrationEvent("rollback:database_cleaned", sql`${companyTransferRuns.containerRef} || '{"destinationArchived":true}'::jsonb`),
       updatedAt: new Date(),
     }).where(and(
       eq(companyTransferRuns.id, runId), eq(companyTransferRuns.companyId, companyId),
@@ -412,7 +455,7 @@ export const companyTransferRunService = {
   // is resolved. Never persist the storage provider's potentially sensitive error.
   async releaseMigrationRollbackClaim(db: Db, runId: string, _error: string): Promise<boolean> {
     const released = await db.update(companyTransferRuns)
-      .set({ status: "failed", error: "migration rollback failed; retry recovery", finishedAt: new Date(), updatedAt: new Date() })
+      .set({ containerRef: appendTransferEvent("rollback:failed"), status: "failed", error: "migration rollback failed; retry recovery", finishedAt: new Date(), updatedAt: new Date() })
       .where(and(
         eq(companyTransferRuns.id, runId),
         eq(companyTransferRuns.direction, "import"),
@@ -425,7 +468,7 @@ export const companyTransferRunService = {
 
   async finishMigrationRollback(db: Db, runId: string): Promise<boolean> {
     const finished = await db.update(companyTransferRuns)
-      .set({ status: "rolled_back", error: null, finishedAt: new Date(), updatedAt: new Date() })
+      .set({ containerRef: appendTransferEvent("rollback:completed"), status: "rolled_back", error: null, finishedAt: new Date(), updatedAt: new Date() })
       .where(and(
         eq(companyTransferRuns.id, runId),
         eq(companyTransferRuns.direction, "import"),
@@ -567,7 +610,7 @@ export const companyTransferRunService = {
   async complete(db: Db, runId: string): Promise<boolean> {
     const completed = await db
       .update(companyTransferRuns)
-      .set({ status: "completed", error: null, finishedAt: new Date(), updatedAt: new Date() })
+      .set({ containerRef: appendTransferEvent("apply:completed"), status: "completed", error: null, finishedAt: new Date(), updatedAt: new Date() })
       .where(and(
         eq(companyTransferRuns.id, runId),
         // A completed migration must retain the same atomically claimed destination.
@@ -625,6 +668,7 @@ export const companyTransferRunService = {
       .update(companyTransferRuns)
       .set({
         status: "failed",
+        containerRef: appendTransferEvent("apply:failed"),
         // Migration failures may originate in adapters or secret-bearing input;
         // keep the durable ledger diagnostic-free while retaining legacy details
         // for ordinary chunked imports.
@@ -650,6 +694,8 @@ export const companyTransferRunService = {
       .update(companyTransferRuns)
       .set({
         status: "failed",
+        containerRef: sql`case when ${companyTransferRuns.status} = 'rolling_back'
+          then ${appendMigrationEvent("rollback:interrupted")} else ${appendTransferEvent("apply:interrupted")} end`,
         error: "apply interrupted by a restart — verify whether the import completed before retrying",
         finishedAt: new Date(),
         updatedAt: new Date(),
