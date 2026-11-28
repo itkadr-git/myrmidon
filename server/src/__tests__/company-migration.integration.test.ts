@@ -2528,9 +2528,20 @@ describe("company migration dry run", () => {
     const run = (await db.select().from(companyTransferRuns)).find((entry) => entry.companyId === destination!.id);
     expect(run?.status).toBe("failed");
     expect((await storage.headObject(destination!.id, imported.objectKey)).exists).toBe(true);
-    const rollback = await request(app)
+    const rollbackRequest = () => request(app)
       .post(`/api/companies/${source!.id}/migrations/${run!.id}/rollback`)
       .send({ confirm: "recover partial logo import" });
+    const objectPath = path.join(root, imported.objectKey);
+    const replacement = Buffer.from("edited-logo"); // Same length, different bytes.
+    const destinationAssets = await db.select().from(assets).where(eq(assets.companyId, destination!.id));
+    await writeFile(objectPath, replacement);
+    expect((await rollbackRequest()).status).toBe(409);
+    expect(await companyTransferRunService.getRun(db, run!.id)).toEqual(run);
+    expect(await companyService(db).getById(destination!.id)).toMatchObject({ status: destination!.status });
+    expect(await db.select().from(assets).where(eq(assets.companyId, destination!.id))).toEqual(destinationAssets);
+    expect(await readFile(objectPath)).toEqual(replacement);
+    await writeFile(objectPath, "source-logo");
+    const rollback = await rollbackRequest();
     expect(rollback.status).toBe(200);
     expect((await storage.headObject(destination!.id, imported.objectKey)).exists).toBe(false);
     expect((await storage.headObject(source!.id, original.objectKey)).exists).toBe(true);
@@ -2596,6 +2607,15 @@ describe("company migration dry run", () => {
     } finally {
       interruptedDelete.mockRestore();
     }
+    const objectPath = path.join(root, uploaded.objectKey);
+    const replacement = Buffer.from("modified logo");
+    await writeFile(objectPath, replacement);
+    expect((await rollBack()).status).toBe(409);
+    expect(await readFile(objectPath)).toEqual(replacement);
+    expect(await companyTransferRunService.getRun(db, run!.id)).toMatchObject({
+      status: "failed", completedParts: [uploaded.objectKey],
+    });
+    await rm(objectPath);
     const rollback = await rollBack();
     expect(rollback.status, JSON.stringify(rollback.body)).toBe(200);
     expect(rollback.body).toMatchObject({ runId: failedRunId, status: "rolled_back" });
@@ -2609,7 +2629,7 @@ describe("company migration dry run", () => {
     expect(status.body.history).toEqual([
       "apply:started", "destination:committed", "owner:committed", "apply:failed",
       "rollback:started", "rollback:database_cleaned", "rollback:failed",
-      "rollback:started", "rollback:completed",
+      "rollback:started", "rollback:failed", "rollback:started", "rollback:completed",
     ]);
     const deletionAfterSettlement = vi.spyOn(storage, "deleteObject");
     try {
