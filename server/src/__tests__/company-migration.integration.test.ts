@@ -2358,7 +2358,9 @@ describe("company migration dry run", () => {
 
     const settlement = vi.spyOn(companyTransferRunService, "complete").mockRejectedValueOnce(new Error("fixture: lost settlement after issue commit"));
     try {
-      expect((await apply()).status).toBe(409);
+      const interrupted = await apply();
+      expect(interrupted.status, JSON.stringify(interrupted.body)).toBe(409);
+      expect(interrupted.body.error).toBe("Migration apply failed; inspect its status and recover the destination before retrying.");
       expect(settlement).toHaveBeenCalledWith(db, runId);
     } finally {
       settlement.mockRestore();
@@ -2696,7 +2698,10 @@ describe("company migration dry run", () => {
         throw new Error("fixture: interrupted after deletion");
       });
       try {
-        expect((await apply()).status).toBe(409);
+        const interrupted = await apply();
+        expect(interrupted.status, JSON.stringify(interrupted.body)).toBe(409);
+        expect(deletion).toHaveBeenCalledWith(destinationId, orphan, original.sha256);
+        expect((await storage.headObject(destinationId, orphan!)).exists).toBe(false);
         expect(await companyTransferRunService.getRun(db, runId)).toEqual(checkpoint);
         expect(upload).toHaveBeenCalledTimes(1);
       } finally {
