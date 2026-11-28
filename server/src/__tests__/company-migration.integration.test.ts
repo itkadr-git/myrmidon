@@ -1134,10 +1134,10 @@ describe("company migration dry run", () => {
     expect(recovered?.containerRef).toMatchObject({
       initialCompanyFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
     });
-    expect(await companyTransferRunService.matchesInitialMigrationCompany(db, run.id, "crash-source", destination.id)).toBe(true);
+    expect(await companyTransferRunService.matchesMigrationCompanyCheckpoint(db, run.id, "crash-source", destination.id)).toBe(true);
     // Checking only updatedAt would miss writes made without an ORM timestamp update.
     await db.update(companies).set({ description: "Independent edit" }).where(eq(companies.id, destination.id));
-    expect(await companyTransferRunService.matchesInitialMigrationCompany(db, run.id, "crash-source", destination.id)).toBe(false);
+    expect(await companyTransferRunService.matchesMigrationCompanyCheckpoint(db, run.id, "crash-source", destination.id)).toBe(false);
     expect(recovered?.completedParts).toEqual([key]);
     expect((await storage.headObject(destination.id, key)).exists).toBe(true);
     expect(await companyTransferRunService.claimApply(db, run.id)).toBe(false);
@@ -2338,6 +2338,13 @@ describe("company migration dry run", () => {
     expect(await companyTransferRunService.getRun(db, runId)).toMatchObject({
       status: "failed", containerRef: { issueProvenance: { attachmentsCommitted: true } },
     });
+
+    const [destination] = await db.select().from(companies).where(eq(companies.id, companyId));
+    const committedRun = await companyTransferRunService.getRun(db, runId);
+    await db.update(companies).set({ issueCounter: destination!.issueCounter + 1 }).where(eq(companies.id, companyId));
+    expect((await apply()).status).toBe(409);
+    expect(await companyTransferRunService.getRun(db, runId)).toEqual(committedRun);
+    await db.update(companies).set({ issueCounter: destination!.issueCounter }).where(eq(companies.id, companyId));
 
     const resumed = await apply();
     expect(resumed.status, JSON.stringify(resumed.body)).toBe(200);

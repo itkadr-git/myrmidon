@@ -5407,8 +5407,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       };
       const resumedId = options?.resumeMigrationDestinationId;
       if (resumedId && (!options?.resumeMigrationCheckpoint || !options.transferRunId || !options.sourceCompanyId
-        || !await companyTransferRunService.matchesInitialMigrationCompany(db, options.transferRunId, options.sourceCompanyId, resumedId))) {
-        throw conflict("Migration destination no longer matches its creation checkpoint.");
+        || !await companyTransferRunService.matchesMigrationCompanyCheckpoint(db, options.transferRunId, options.sourceCompanyId, resumedId))) {
+        throw conflict("Migration destination no longer matches its checkpoint.");
       }
       const created = resumedId
         ? await companies.getById(resumedId)

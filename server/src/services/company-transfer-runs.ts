@@ -211,9 +211,9 @@ const migrationDatabaseCleanupComplete = sql`(
 )`;
 
 export const companyTransferRunService = {
-  // This proves only the initial company row, not its children. It is not a
-  // deletion predicate: rollback must separately verify all dependent writes.
-  async matchesInitialMigrationCompany(db: Db, runId: string, sourceCompanyId: string, companyId: string): Promise<boolean> {
+  // This rechecks only the company row, not the child rows verified when
+  // claiming the checkpoint. The atomic issue batch advances the company counter.
+  async matchesMigrationCompanyCheckpoint(db: Db, runId: string, sourceCompanyId: string, companyId: string): Promise<boolean> {
     const [row] = await db.select({ id: companies.id })
       .from(companies)
       .innerJoin(companyTransferRuns, eq(companies.id, companyTransferRuns.companyId))
@@ -227,7 +227,10 @@ export const companyTransferRunService = {
         sql`${companyTransferRuns.containerRef}->>'destinationClaimed' = 'true'`,
         sql`${companyTransferRuns.containerRef}->>'destinationCompanyId' = ${companies.id}::text`,
         sql`${companies.id}::text <> ${sourceCompanyId}`,
-        sql`${companyTransferRuns.containerRef}->>'initialCompanyFingerprint' = ${migrationCompanyFingerprint}`,
+        sql`(case when ${companyTransferRuns.containerRef} ? 'issueProvenance'
+          then ${companyTransferRuns.containerRef}->'issueProvenance'->>'companyFingerprint'
+          else ${companyTransferRuns.containerRef}->>'initialCompanyFingerprint'
+        end) = ${migrationCompanyFingerprint}`,
       ));
     return row !== undefined;
   },
