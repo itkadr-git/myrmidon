@@ -9,6 +9,8 @@
 # board serialized content as a Node Buffer object and the only symptom was a
 # bare "not materialized").
 
+import base64
+import hashlib
 import os
 import sys
 import tempfile
@@ -74,6 +76,33 @@ for e, needle in (
 # 5. an empty list is the unassign path: the managed segment is cleared
 materialize_run_skills([])
 check(not any(ROOT.iterdir()), "managed segment cleared by an empty list")
+
+# Full revision delivery and replacement, with SKILL.md unchanged across revisions.
+def bundle(files):
+    return {
+        **entry("alpha", files["SKILL.md"].decode()),
+        "manifest": [{"path": path, "sha256": hashlib.sha256(data).hexdigest()} for path, data in files.items()],
+        "files": [{"path": path, "base64": base64.b64encode(data).decode()} for path, data in files.items()],
+    }
+
+
+def disk_hashes():
+    skill = ROOT / "alpha"
+    return {p.relative_to(skill).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in skill.rglob("*") if p.is_file()}
+
+
+files = {"SKILL.md": b"---\nname: alpha\n---\nBody\n", "scripts/one": b"first\n",
+         "scripts/two": b"\x00\xff\n", "resources/nested/info.txt": b"info\n"}
+for revision in (files, {**files, "scripts/one": b"updated\n"}):
+    payload = [bundle(revision)]
+    written = materialize_run_skills(payload)
+    check(verify_run_skills(payload, written) is None, "full revision verified")
+    check(disk_hashes() == {p: hashlib.sha256(b).hexdigest() for p, b in revision.items()},
+          "exact full revision paths and hashes on disk")
+    (ROOT / "alpha" / "scripts" / "removed").write_bytes(b"not in next revision")
+    (ROOT / "stale-root-file").write_bytes(b"stale")
+check(not (ROOT / "stale-root-file").is_symlink(), "fixture is local")
 
 # 6. the failure message carries the reason (wiring in api_server_runs)
 src = open(os.path.join(sys.argv[1] if len(sys.argv) > 1 else "/opt/hermes-src", "gateway/platforms/api_server_runs.py")).read()

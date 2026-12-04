@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi, afterEach } from "vitest";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -310,4 +311,33 @@ describe("buildPaperclipSkillsField", () => {
   it("exposes the field name the run body must carry", () => {
     expect(PAPERCLIP_SKILLS_FIELD).toBe("paperclip_skills");
   });
+});
+
+it("delivers the exact selected revision inventory, including binary and nested files", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-revision-"));
+  const files = {
+    "SKILL.md": Buffer.from("---\nname: alpha\n---\nBody\n"),
+    "scripts/one": Buffer.from("first\n"),
+    "scripts/two": Buffer.from([0, 255, 10]),
+    "resources/nested/info.txt": Buffer.from("info\n"),
+  };
+  try {
+    for (const [rel, bytes] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
+      await fs.writeFile(path.join(dir, rel), bytes);
+    }
+    const result = await reconcileGatewayPaperclipSkills(
+      skillConfig([skillEntry("company/alpha", "alpha", dir)], ["company/alpha"]),
+      { moduleDir: MODULE_DIR },
+    );
+    const wire = JSON.parse(JSON.stringify(buildPaperclipSkillsField(result)));
+    expect(wire[0].manifest).toEqual(Object.entries(files).sort(([a], [b]) => a.localeCompare(b))
+      .map(([path, bytes]) => ({ path, sha256: createHash("sha256").update(bytes).digest("hex") })));
+    expect(Object.fromEntries(wire[0].files.map((file: { path: string; base64: string }) =>
+      [file.path, Buffer.from(file.base64, "base64")]))).toEqual(files);
+    wire[0].files.pop();
+    expect(() => factCheckGatewayPaperclipSkills({ skills: wire, expected: result!.expected })).toThrow();
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });
