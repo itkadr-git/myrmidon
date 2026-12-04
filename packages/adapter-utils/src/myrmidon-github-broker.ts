@@ -366,10 +366,68 @@ function paperclipRepositoryFromOrigin(cwd, env, originalPath) {
   }
 }
 
+// Only known gh options may precede the first repository positional.
+function paperclipRepositoryFromPositional(args) {
+  if (args[0] !== 'repo' || !['view', 'clone'].includes(args[1])) return null;
+  const valued = new Set(['--branch', '-b', '--json', '--jq', '-q', '--template', '-t', '--upstream-remote-name', '-u']);
+  const switches = new Set(['--web', '-w', '--no-upstream']);
+  let positionalOnly = false;
+  for (let index = 2; index < args.length; index++) {
+    const arg = args[index];
+    if (!positionalOnly && arg === '--') { positionalOnly = true; continue; }
+    if (!positionalOnly && arg.startsWith('-')) {
+      if (valued.has(arg)) { index++; continue; }
+      if (switches.has(arg) || [...valued].some(flag => arg.startsWith(flag + '='))) continue;
+      return null;
+    }
+    const shorthand = /^(?:[A-Za-z0-9-]+\/[A-Za-z0-9._-]+|(?:www\.)?github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+)$/i.test(arg);
+    const url = args[1] === 'clone' && /^(?:https?:\/\/(?:www\.)?github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+|git@(?:www\.)?github\.com:[A-Za-z0-9-]+\/[A-Za-z0-9._-]+)$/i.test(arg);
+    return shorthand || url ? paperclipNormalizeRepository(arg) : null;
+  }
+  return null;
+}
+
+function paperclipGhApiEndpoint(args) {
+  const valued = new Set([
+    '--cache', '--field', '--header', '--hostname', '--input', '--jq',
+    '--method', '--preview', '--raw-field', '--template',
+  ]);
+  const shortValued = new Set(['F', 'H', 'q', 'X', 'p', 'f', 't']);
+  const switches = new Set([
+    '--allow-escape-sequences', '--help', '--include', '--paginate', '--silent', '--slurp', '--verbose',
+  ]);
+  for (let index = 1; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--') return args[index + 1] ?? '';
+    if (!arg.startsWith('-') || arg === '-') return arg;
+    if (arg.startsWith('--')) {
+      const equals = arg.indexOf('=');
+      const flag = equals < 0 ? arg : arg.slice(0, equals);
+      if (valued.has(flag)) { if (equals < 0) index++; continue; }
+      if (switches.has(flag)) continue;
+      return '';
+    }
+    // Short switches can be grouped; a value-taking shorthand consumes the rest.
+    for (let offset = 1; offset < arg.length; offset++) {
+      const flag = arg[offset];
+      if (shortValued.has(flag)) { if (offset === arg.length - 1) index++; break; }
+      if (flag !== 'i' && flag !== 'h') return '';
+      if (arg[offset + 1] === '=') break;
+    }
+  }
+  return '';
+}
+
 function paperclipTargetRepository(program, args, env, originalPath) {
   if (program === 'gh') {
     const explicit = paperclipRepositoryFromArgs(args) ?? (env.GH_REPO || null);
     if (explicit) return paperclipNormalizeRepository(explicit);
+    if (args[0] === 'api') {
+      const match = /^\/?repos\/([^/?#]+)\/([^/?#]+)/.exec(paperclipGhApiEndpoint(args));
+      if (match) return paperclipNormalizeRepository(match[1] + '/' + match[2]);
+    }
+    const positional = paperclipRepositoryFromPositional(args);
+    if (positional) return positional;
     return paperclipRepositoryFromOrigin(process.cwd(), env, originalPath);
   }
   const fromArgs = paperclipRepositoryFromGitArgs(args);

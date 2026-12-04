@@ -31,6 +31,7 @@ export async function applyGitHubAppIdentity(
     issueId: string | null;
     responsibleUserId: string | null;
     repository: string | null;
+    repositoryInferred?: boolean;
   },
 ): Promise<{ summary: GitHubCredentialSummary; env: Record<string, string>; expiresAt?: string } | null> {
   const secrets = secretService(db);
@@ -83,6 +84,7 @@ export async function applyGitHubAppIdentity(
           login: resolution.name,
           repository: resolution.repository,
           authenticationMode: "managed",
+          commitIdentity: resolution.credential.commitIdentity,
         },
         env: buildGitAuthInvocation(resolution.credential).env,
         ...(resolution.credential.identitySource === "pat" ? {} : { expiresAt: resolution.expiresAt }),
