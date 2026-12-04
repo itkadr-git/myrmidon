@@ -144,8 +144,6 @@ describe("ConnectClientDialog", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    // Keep the fixture active independently of the runner's calendar date.
-    vi.setSystemTime(new Date("2026-08-19T00:00:00.000Z"));
     copyTextMock.mockResolvedValue(undefined);
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -155,7 +153,6 @@ describe("ConnectClientDialog", () => {
   afterEach(() => {
     flushSync(() => root.unmount());
     container.remove();
-    vi.useRealTimers();
   });
 
   /** The Copy button of the active client-snippet panel. */
