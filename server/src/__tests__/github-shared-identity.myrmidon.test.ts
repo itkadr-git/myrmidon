@@ -779,6 +779,34 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(other.body).toMatchObject({ status: "absent", env: {} });
   });
 
+  it("keeps the administrative profile out of runtime credential responses", async () => {
+    const input = await seed();
+    const repository = "owner-a/repo-a";
+    const profile = { companyId: input.companyId, agentId: input.agentId, repository,
+      name: "Synthetic Committer", email: "commit@example.invalid" };
+    const secretId = await registerApp(input, { appId: "101", key: KEY_A, installationId: "5001", tokenPrefix: "tok-a", repos: [repository] });
+    await writeGitHubSharedIdentitySettings(db, input.companyId, rules([entry(secretId, { installationId: "5001" })]));
+    const app = express();
+    app.use(express.json());
+    app.use(runtimeConnectionIntentRoutes(db));
+    app.use(errorHandler);
+    const token = createRuntimeToolsToken({ ...input, responsibleUserId: "user-a", scope: "github_credentials" })!.token;
+    vi.stubEnv("MYRMIDON_GIT_COMMIT_PROFILES", JSON.stringify([profile]));
+    try {
+      const response = await request(app)
+        .post("/runtime-tools/github/credentials")
+        .set("x-paperclip-github-capability", token)
+        .send({ repository, purpose: "git" });
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({ status: "available", source: "app", repository, env: { GIT_AUTHOR_NAME: "Agent A" } });
+      expect(response.body).not.toHaveProperty("gitIdentity");
+      expect(response.text).not.toContain(profile.name);
+      expect(response.text).not.toContain(profile.email);
+    } finally {
+      vi.stubEnv("MYRMIDON_GIT_COMMIT_PROFILES", undefined);
+    }
+  });
+
   describe("settings API", () => {
     function server(actor: Record<string, unknown>) {
       const app = express();

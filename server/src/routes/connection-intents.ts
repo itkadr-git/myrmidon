@@ -132,9 +132,9 @@ export function runtimeConnectionIntentRoutes(db: Db) {
     // git/gh operation targets; a GitHub App token is minted per repository.
     const repository = typeof req.body?.repository === "string" && req.body.repository.length <= 300
       ? req.body.repository : null;
+    // A runtime capability authenticates the run, not the process making this request.
     res.json(await resolveGitHubOperationCredentials(db, {
       companyId, agentId, runId, repository,
-      purpose: claims && req.body?.purpose === "git" ? "git" : undefined,
     }));
   });
 
