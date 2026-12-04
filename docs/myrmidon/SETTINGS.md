@@ -2617,18 +2617,11 @@ edits `instance_settings.general.myrmidonGithubSharedIdentity[companyId]`:
 | `apps[].installationId` | `null` | Installation id; `null` — discovered per repository (`GET /repos/{owner}/{repo}/installation`). |
 | `apps[].roles` / `apps[].agentIds` | `[]` | Agents that may use the App (by role or id). Both empty: nobody. |
 | `apps[].allowedRepos` | `[]` | `owner/repo` or `owner/<pattern with *>` the App serves; the owner is literal. The broker picks the App by the target repository of each operation; a repository matched by two Apps is an error. |
-| `commitEmailDomain` | `null` (`agents.myrmidon.invalid`) | Domain of the default agent commit email `<agent-slug>@<domain>`. |
+| `commitEmailDomain` | `null` (`agents.myrmidon.invalid`) | Domain of the agent's commit email `<agent-slug>@<domain>`. Author and committer stay the agent. |
 | `pats[]` | `[]` | Static GitHub PAT entries, independently scoped by `tokenSecretId` (active company secret), explicit `agentIds`, and `allowedRepos`. A PAT must never overlap an App or another PAT for the same agent/repository. |
 | `pats[].tokenSecretId` | — | Active company secret holding the PAT. The broker resolves it per operation and never returns it in the identity summary. |
 | `pats[].agentIds` | `[]` | Explicit agent UUID allowlist; empty means nobody. |
 | `pats[].allowedRepos` | `[]` | Literal owner and repository pattern allowlist. PAT identity is selected only when both the agent and repository match. |
-| `pats[].commitIdentityOverrides` | `[]` | Optional Git name and email for an exact `agentId` and `owner/repo` pair already authorized by this PAT grant. A board operator with `tools:manage_connections` can change it. When the broker selects this grant for that pair, the managed launcher uses the override for author and committer on new commits. Without a matching override, managed PAT commits use the agent identity. The override does not grant GitHub access. |
-
-After a managed operation, check the identity supplied by the broker at
-`GET /api/myrmidon/companies/:companyId/github-shared-identity/runs/:runId/commit-identity`.
-Check what Git actually stored with `git log -1 --format='%H | %an <%ae> | %cn <%ce>'`.
-See the [PAT commit identity guide](../../doc/github-pat-commit-identity.md)
-for setup and how `git commit --amend` handles existing authorship.
 
 The board mints installation tokens itself (RS256 JWT, `POST
 /app/installations/{id}/access_tokens`), narrowed to the one target
