@@ -298,6 +298,8 @@ function paperclipRepositoryFromArgs(args) {
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--') break;
+    // The input filename is data even when it looks like a repository flag.
+    if (args[0] === 'api' && arg === '--input') { index++; continue; }
     if (arg === '-R' || arg === '--repo') return args[index + 1] ?? null;
     if (arg.startsWith('--repo=')) return arg.slice('--repo='.length);
     if (arg.startsWith('-R') && arg.length > 2) return arg.slice(2);
