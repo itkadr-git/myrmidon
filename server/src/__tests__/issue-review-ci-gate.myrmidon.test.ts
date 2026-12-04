@@ -280,10 +280,16 @@ describeEmbeddedPostgres("real PATCH review CI gate with isolated transport", ()
     expect(comments.some((comment) => comment.authorAgentId === reviewer && comment.body.includes("server/src/example.ts:42 remains broken"))).toBe(true);
     expect(JSON.stringify([diagnostic.mock.calls, warning.mock.calls, error.mock.calls, success.body])).not.toContain(canary);
   });
-  it.each(["approve", "changes"] as const)("admits %s for a private repo without CI result only after its current head is green and synced", async (verdict) => {
+  it.each([
+    ["approve", "1", "2"],
+    ["approve", "a", "b"],
+    ["changes", "1", "2"],
+    ["changes", "a", "b"],
+  ] as const)("admits %s for a private repo only when the full SHA ending in %s matches green, synced CI", async (verdict, currentDigit, staleDigit) => {
     const { companyId } = await seedCompanyWithBoardAccess(ctx.db, "Private repository CI");
     const author = randomUUID(), reviewer = randomUUID(), issueId = randomUUID(), runId = randomUUID(), stageId = randomUUID();
-    const oldHead = "a".repeat(40), newHead = "b".repeat(40);
+    const sharedPrefix = currentDigit.repeat(39);
+    const oldHead = sharedPrefix + staleDigit, newHead = sharedPrefix + currentDigit;
     const base = { companyId, status: "idle", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} };
     const repo = "acme/private-ci";
     const url = `https://github.com/${repo}/pull/7`;
@@ -316,8 +322,8 @@ describeEmbeddedPostgres("real PATCH review CI gate with isolated transport", ()
     });
     const app = routeApp(ctx.db, { type: "agent", agentId: reviewer, companyId, source: "agent_key", runId } as never, issueRoutes);
     const submit = (head: string) => request(app).patch(`/api/issues/${issueId}`).send(verdict === "approve"
-      ? { status: "done", comment: `APPROVE PR #7 head ${head}` }
-      : { status: "in_progress", comment: `REQUEST CHANGES PR #7 head ${head}: server/src/example.ts:42 is broken` });
+      ? { status: "done", comment: `APPROVE PR #7 ${head}` }
+      : { status: "in_progress", comment: `REQUEST CHANGES PR #7 ${head}: server/src/example.ts:42 is broken` });
 
     expect((await submit(oldHead)).status).toBe(422);
     visible = true;
@@ -337,8 +343,9 @@ describeEmbeddedPostgres("real PATCH review CI gate with isolated transport", ()
     checkHead = newHead;
     conclusion = "success";
     const stale = await submit(oldHead);
-    expect(stale.status).toBe(422);
+    expect(stale.status, JSON.stringify(stale.body)).toBe(422);
     expect(stale.body.error).toContain("superseded pull request head");
+    expect(await decisions()).toHaveLength(0);
     const accepted = await submit(newHead);
     expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
     expect(await decisions()).toHaveLength(1);
