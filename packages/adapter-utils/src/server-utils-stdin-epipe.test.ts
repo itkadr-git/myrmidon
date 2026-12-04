@@ -35,7 +35,12 @@ describe("runChildProcess stdin errors", () => {
         stdin: "initial-input",
       },
     );
-    const running = runningProcesses.get(runId);
+    let running;
+    const deadline = Date.now() + 2_000;
+    while (!running && Date.now() < deadline) {
+      running = runningProcesses.get(runId);
+      if (!running) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     expect(running).toBeDefined();
     try {
       const error = Object.assign(new Error("EIO marker"), { code: "EIO" });
