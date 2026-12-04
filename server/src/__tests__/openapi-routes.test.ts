@@ -75,6 +75,7 @@ const apiPrefixes: Record<string, string> = {
   "resource-memberships.ts": "/api",
   "remote-agent-profiles.ts": "/api",
   "routines.ts": "/api",
+  "scoped-git-commits.ts": "/api",
   "secrets.ts": "/api",
   "sidebar-badges.ts": "/api",
   "status-strip.ts": "/api",
@@ -118,6 +119,9 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   // API document, so retain exact exclusions for both sides of the comparison.
   "POST /api/chat-webhooks/agentmail/{publicId}",
   "POST /api/chat-webhooks/{publicId}/{provider}",
+  // This operator-only operation requires a separately provisioned server checkout.
+  // Its contract is documented in docs/myrmidon/changes/ope-15845.md.
+  "POST /api/companies/{companyId}/runs/{runId}/scoped-git-commits",
 ]);
 
 // The set of contract-first routes whose OpenAPI document leads the mounted
