@@ -24,7 +24,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import { agents, companySecrets, type Db } from "@myrmidon/db";
+import { agents, companySecrets, heartbeatRuns, runIdentityContexts, type Db } from "@myrmidon/db";
 import { logActivity } from "../../services/activity-log.js";
 import { assertActorCompanyPermission, assertBoard, assertCompanyAccess, getActorInfo } from "../../routes/authz.js";
 import { validate } from "../../middleware/validate.js";
@@ -161,6 +161,26 @@ export function myrmidonGitHubSharedIdentityRoutes(db: Db) {
     assertBoard(req);
     assertCompanyAccess(req, companyId);
     res.json(await view(companyId));
+  });
+
+  // Observed metadata from the run's active context, not a credential probe.
+  router.get(`${base}/runs/:runId/commit-identity`, async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertBoard(req);
+    assertCompanyAccess(req, companyId);
+    const runId = z.string().uuid().safeParse(req.params.runId);
+    if (!runId.success) throw notFound("Run not found");
+    const [run] = await db.select({ agentId: heartbeatRuns.agentId, github: runIdentityContexts.github })
+      .from(heartbeatRuns)
+      .leftJoin(runIdentityContexts, and(eq(runIdentityContexts.id, heartbeatRuns.activeIdentityContextId), eq(runIdentityContexts.companyId, companyId)))
+      .where(and(eq(heartbeatRuns.id, runId.data), eq(heartbeatRuns.companyId, companyId)));
+    if (!run) throw notFound("Run not found");
+    const summary = z.object({
+      status: z.literal("available"),
+      repository: z.string(),
+      commitIdentity: z.object({ name: z.string(), email: z.string() }),
+    }).safeParse(run.github);
+    res.json({ agentId: run.agentId, ...(summary.success ? summary.data : { commitIdentity: null }) });
   });
 
   // myrmidon(GITHUB-APP-MANIFEST): one-click GitHub App registration — start.

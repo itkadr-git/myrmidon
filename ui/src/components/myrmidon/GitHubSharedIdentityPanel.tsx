@@ -38,6 +38,7 @@ import {
   githubAppPermissionLevelsFor,
   type GitHubAppPermissionLevel,
   type GitHubAppPermissions,
+  type GitHubPatEntry,
   type GitHubSharedIdentityPut,
   type GitHubSharedIdentityView,
 } from "./githubSharedIdentityApi";
@@ -57,7 +58,7 @@ type AppDraft = {
   slug?: string | null;
 };
 
-type PatDraft = { id: string; name: string; tokenSecretId: string; allowedRepos: string; agentIds: string[] };
+type PatDraft = Omit<GitHubPatEntry, "allowedRepos"> & { allowedRepos: string };
 type Draft = { enabled: boolean; commitEmailDomain: string; apps: AppDraft[]; pats: PatDraft[] };
 
 function draftFrom(view: GitHubSharedIdentityView): Draft {
@@ -91,6 +92,7 @@ export function bodyFromDraft(draft: Draft): GitHubSharedIdentityPut {
       tokenSecretId: pat.tokenSecretId.trim(),
       allowedRepos: splitList(pat.allowedRepos),
       agentIds: pat.agentIds.map((agentId) => agentId.trim()),
+      ...(pat.commitIdentityOverrides ? { commitIdentityOverrides: pat.commitIdentityOverrides } : {}),
     })),
     apps: draft.apps.map((app) => ({
       id: app.id,

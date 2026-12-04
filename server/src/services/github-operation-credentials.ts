@@ -51,6 +51,7 @@ export type GitHubCredentialSummary = {
   connectionId?: string;
   grantId?: string;
   authenticationMode?: "managed" | "host" | "anonymous";
+  commitIdentity?: { name: string; email: string };
   expiresAt?: string;
 };
 
@@ -104,6 +105,7 @@ interface CachedGitHubCredentialResult {
   connectionId?: string | null;
   grantId?: string | null;
   authenticationMode?: string;
+  commitIdentity?: GitHubCredentialSummary["commitIdentity"];
   expiresAt?: string;
   reason?: string;
   env: Record<string, string>;
@@ -372,6 +374,7 @@ async function resolveGitHubOperationCredentialsUncached(
       // myrmidon(GITHUB-SHARED-IDENTITY): no dedicated/personal/delegated OAuth
       // grant for this run — a self-hosted GitHub App may serve the repository.
       if (!resolved.configured || resolved.noCandidate) {
+        const repository = normalizeGitHubRepository(input.repository);
         const app = await applyGitHubAppIdentity(db, {
           companyId: input.companyId,
           agentId: input.agentId,
@@ -384,7 +387,8 @@ async function resolveGitHubOperationCredentialsUncached(
             context?.cause === "company_default"
               ? null
               : (context?.responsibleUserId ?? null),
-          repository: normalizeGitHubRepository(input.repository) ?? (await inferRunRepository(db, run)),
+          repository: repository ?? (await inferRunRepository(db, run)),
+          repositoryInferred: !repository,
         });
         if (app) {
           summary = app.summary;

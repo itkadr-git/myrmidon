@@ -89,7 +89,14 @@ export interface AppInstallUrlResponse {
   installUrl: string;
 }
 
-export interface GitHubPatEntry { id: string; name: string; tokenSecretId: string; agentIds: string[]; allowedRepos: string[]; }
+export interface GitHubPatEntry {
+  id: string;
+  name: string;
+  tokenSecretId: string;
+  agentIds: string[];
+  allowedRepos: string[];
+  commitIdentityOverrides?: Array<{ agentId: string; repository: string; name: string; email: string }>;
+}
 
 export interface GitHubSharedIdentitySettings {
   version: 1;
