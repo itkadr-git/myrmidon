@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ExecFileOptions } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,24 @@ import type { Db } from "@myrmidon/db";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
 import { createScopedGitLauncher } from "../services/scoped-git-launcher.js";
+
+const atCommitTreeLaunch = vi.hoisted(() => vi.fn<() => void>());
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  const { promisify } = await import("node:util");
+  const exec = promisify(actual.execFile);
+  return {
+    ...actual,
+    execFile: Object.assign(actual.execFile.bind(undefined), {
+      [promisify.custom]: (file: string, args: string[], options: ExecFileOptions) => {
+        const child = exec(file, args, options);
+        // Sample at the spawn boundary before the launcher can restore shared env.
+        if (args.includes("commit-tree")) atCommitTreeLaunch();
+        return child;
+      },
+    }),
+  };
+});
 
 vi.mock("../services/github-operation-credentials.js", () => ({
   resolveGitHubOperationCredentials: vi.fn(),
@@ -21,6 +39,8 @@ const identity = {
   GIT_COMMITTER_NAME: "Synthetic Committer",
   GIT_COMMITTER_EMAIL: "committer@example.invalid",
 };
+const identityKeys = Object.keys(identity);
+const hooks = ["pre-commit", "commit-msg", "post-commit", "reference-transaction"];
 
 function credentials(source: "pat" | "app") {
   return {
@@ -33,16 +53,18 @@ function credentials(source: "pat" | "app") {
 let root: string;
 let cwd: string;
 let tree: string;
-let hookMarker: string;
 
 function git(...args: string[]) {
   return execFileSync("/usr/bin/git", args, {
-    cwd, encoding: "utf8", env: { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" },
+    cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    env: { PATH: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" },
   }).trim();
 }
 
 beforeEach(() => {
   resolveCredentials.mockReset();
+  atCommitTreeLaunch.mockReset();
+  for (const key of identityKeys) vi.stubEnv(key, undefined);
   root = mkdtempSync(join(tmpdir(), "myrmidon-scoped-git-"));
   cwd = join(root, "checkout");
   mkdirSync(cwd, { mode: 0o700 });
@@ -53,17 +75,20 @@ beforeEach(() => {
   git("config", "commit.gpgsign", "true");
   // The protected operation must not invoke even an installed signing helper.
   const signer = join(root, "signer");
-  hookMarker = join(root, "helper-ran");
-  writeFileSync(signer, `#!/bin/sh\ntouch '${hookMarker}'\nexit 1\n`, { mode: 0o700 });
+  const markInvocation = '#!/bin/sh\n: > "$0.ran"\n';
+  writeFileSync(signer, `${markInvocation}exit 1\n`, { mode: 0o700 });
   git("config", "gpg.program", signer);
   git("config", "core.hooksPath", root);
-  for (const hook of ["pre-commit", "commit-msg", "post-commit", "reference-transaction"]) {
-    writeFileSync(join(root, hook), `#!/bin/sh\ntouch '${hookMarker}'\n`, { mode: 0o700 });
+  for (const hook of hooks) {
+    writeFileSync(join(root, hook), markInvocation, { mode: 0o700 });
   }
   tree = git("write-tree");
 });
 
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(root, { recursive: true, force: true });
+});
 
 function binding() {
   return { ...scope, checkout: "checkout" };
@@ -83,11 +108,11 @@ describe("server-side scoped Git launcher", () => {
     resolveCredentials.mockResolvedValue(issued);
     const resolveProfile = vi.fn(async () => identity);
     const launch = createScopedGitLauncher({ db, privateRoot: root, resolveProfile });
-    const neighboringGit = () => Promise.resolve().then(() => ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"].map(
-      (key) => git("var", key).replace(/ \d+ [+-]\d+$/, ""),
-    ));
-    const neighboringBefore = await neighboringGit();
-    const [result, neighboringDuring] = await Promise.all([launch(binding(), request()), neighboringGit()]);
+    const neighborPresence = vi.fn(() => JSON.parse(execFileSync(process.execPath, ["-e", `
+      process.stdout.write(JSON.stringify(process.argv.slice(1).map((key) => Object.hasOwn(process.env, key))));
+    `, ...identityKeys], { encoding: "utf8" })));
+    atCommitTreeLaunch.mockImplementation(neighborPresence);
+    const result = await launch(binding(), request());
 
     expect(resolveCredentials).toHaveBeenCalledExactlyOnceWith(db, scope);
     expect(resolveProfile).toHaveBeenCalledExactlyOnceWith(scope, {
@@ -95,15 +120,21 @@ describe("server-side scoped Git launcher", () => {
     });
     expect(result).toEqual({ commitSha: expect.stringMatching(/^[0-9a-f]{40,64}$/) });
     expect(attribution(result.commitSha)).toEqual(Object.values(identity));
-    expect(neighboringDuring).toEqual(neighboringBefore);
-    expect(await neighboringGit()).toEqual(neighboringBefore);
-    const inherited = execFileSync(process.execPath, ["-e", `console.log(JSON.stringify(Object.fromEntries(
-      Object.keys(process.env).filter((key) => /^GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL)$/.test(key))
-        .map((key) => [key, process.env[key]]),
-    )))`], { encoding: "utf8" });
-    for (const value of Object.values(identity)) expect(inherited).not.toContain(value);
-    expect(existsSync(hookMarker)).toBe(false);
+    expect(neighborPresence).toHaveBeenCalledTimes(1);
+    expect(neighborPresence).toHaveReturnedWith(identityKeys.map(() => false));
+    for (const program of [...hooks, "signer"]) {
+      expect(existsSync(join(root, `${program}.ran`)), program).toBe(false);
+    }
     expect(issued).toEqual(credentials(source));
+  });
+
+  it("can detect installed hooks and the signer with PATH=/dev/null", () => {
+    for (const hook of hooks) {
+      git("hook", "run", hook);
+      expect(existsSync(join(root, `${hook}.ran`)), hook).toBe(true);
+    }
+    expect(() => git("commit-tree", "-S", tree, "-m", "signer control")).toThrow();
+    expect(existsSync(join(root, "signer.ran"))).toBe(true);
   });
 
   it("keeps default attribution when the resolver finds no match for the run scope", async () => {
