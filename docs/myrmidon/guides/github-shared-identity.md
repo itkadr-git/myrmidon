@@ -101,21 +101,24 @@ agent settings or runtime environments. Unset it (or set it to `[]`) and
 restart the board service to disable all profiles without changing access rules.
 Invalid configuration or duplicate matching entries fall back to default attribution.
 
-The managed launcher requests attribution for `git commit`, `git commit-tree`,
-and the two `git var` identity checks only when a single origin identifies the
-same GitHub repository as the broker request. The broker requires a run-bound
-capability and an already-authorized PAT or App result. Overlapping PAT and App
-rules still fail closed. The profile does not grant access or replace a credential.
-The launcher does not persist the profile in the credential cache or Git config.
-Commit hooks and other children of the selected Git invocation inherit its environment.
+The profile applies only to the server's isolated `commit-tree` launcher in a
+service-owned checkout, not to the agent's Git CLI or runtime credential API.
+The launcher verifies the checkout binding and calls the existing broker before
+selecting a profile. Only an authorized shared PAT or App for that repository
+can qualify; overlapping rules still fail closed. The profile neither grants
+access nor changes credential selection. Its four fields are passed directly
+to the target Git process, not persisted in credential caches or Git config.
+The resulting commit itself records the attribution. The operation returns its
+object ID and does not update refs, fetch, or push.
 
-Verify in a test instance with synthetic values and temporary repositories.
-For the allowed agent and repository, run `git var GIT_AUTHOR_IDENT` and
-`git var GIT_COMMITTER_IDENT` through the managed launcher. Both must show
-the configured identity. Repeat from a different authorized repository and
-after disabling the profile: both checks must return to default attribution.
-Verify that denied scopes still cannot obtain a credential. Do not print the
-environment, broker response, or tokens in verification evidence.
+Verify with the synthetic integration cases in
+`server/src/__tests__/github-shared-identity.myrmidon.test.ts`: inspect the four
+attribution fields of a commit object for each allowed PAT/App case. A different
+authorized repository or an unset profile must retain default attribution;
+denied or overlapping scopes must not create commits. The runtime response test
+must keep the profile out even when the caller claims Git purpose. The isolated
+launcher suite separately checks neighboring process and hook/signer isolation.
+Do not print environments, broker responses, or tokens in verification evidence.
 
 ## The vendor cloud connector is off
 

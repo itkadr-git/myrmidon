@@ -19,7 +19,7 @@ import {
 } from "./git-credentials.js";
 import { secretService } from "./secrets.js";
 // myrmidon(GITHUB-SHARED-IDENTITY): self-hosted GitHub App identities, chosen by the target repository
-import { applyGitHubAppIdentity, withScopedGitCommitProfile } from "../myrmidon/github-shared-identity/broker.js";
+import { applyGitHubAppIdentity } from "../myrmidon/github-shared-identity/broker.js";
 import { normalizeGitHubRepository, githubAppsFor, githubPatsFor } from "../myrmidon/github-shared-identity/settings.js";
 import { readGitHubSharedIdentitySettings } from "../myrmidon/github-shared-identity/store.js";
 import { onResetGitHubAppTokenCache } from "../myrmidon/github-shared-identity/index.js";
@@ -95,9 +95,19 @@ async function inferRunRepository(
 const GITHUB_CREDENTIAL_CACHE_TTL_MS = 50 * 60 * 1000; // ~50 minutes
 const GITHUB_CREDENTIAL_CACHE_EXPIRY_MARGIN_MS = 5 * 60 * 1000;
 
-interface CachedGitHubCredentialResult extends GitHubCredentialSummary {
+interface CachedGitHubCredentialResult {
   identityContextId: string | null;
   revision: number | null;
+  status: GitHubCredentialSummary["status"];
+  source?: GitHubCredentialSummary["source"];
+  repository?: string;
+  login?: string;
+  connectionId?: string | null;
+  grantId?: string | null;
+  authenticationMode?: string;
+  commitIdentity?: GitHubCredentialSummary["commitIdentity"];
+  expiresAt?: string;
+  reason?: string;
   env: Record<string, string>;
 }
 
@@ -245,7 +255,6 @@ export async function resolveGitHubOperationCredentials(
     runId: string;
     // myrmidon(GITHUB-SHARED-IDENTITY): `owner/repo` (or a github.com remote) the operation targets
     repository?: string | null;
-    purpose?: "git";
   },
 ) {
   const { run, context } = await captureRunIdentity(db, input);
@@ -292,7 +301,7 @@ export async function resolveGitHubOperationCredentials(
     if (!active) {
       githubCredentialCache.delete(cacheKey);
     } else {
-      return withScopedGitCommitProfile(db, input, cached.result);
+      return cached.result;
     }
   } else if (cached) {
     githubCredentialCache.delete(cacheKey);
@@ -301,12 +310,12 @@ export async function resolveGitHubOperationCredentials(
   // join one in-flight resolution; everyone gets the same token, the broker
   // counter grows only for real resolutions, and no duplicate mint races.
   const inflight = githubCredentialInflight.get(cacheKey);
-  if (inflight) return withScopedGitCommitProfile(db, input, await inflight);
+  if (inflight) return inflight;
   const resolution = resolveGitHubOperationCredentialsUncached(db, input, run, context, cacheKey).finally(() => {
     if (githubCredentialInflight.get(cacheKey) === resolution) githubCredentialInflight.delete(cacheKey);
   });
   githubCredentialInflight.set(cacheKey, resolution);
-  return withScopedGitCommitProfile(db, input, await resolution);
+  return resolution;
 }
 
 async function resolveGitHubOperationCredentialsUncached(

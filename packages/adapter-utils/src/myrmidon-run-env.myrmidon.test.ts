@@ -65,6 +65,13 @@ describe("myrmidon(S2) run environment", () => {
     expect(env).not.toHaveProperty("PAPERCLIPAI_CMD");
   });
 
+  it("keeps board-only Git profiles out of the inherited run environment", () => {
+    const key = "MYRMIDON_GIT_COMMIT_PROFILES";
+    const processEnv = { ...SERVER_ENV, [key]: "synthetic-profile" };
+    expect(filterMyrmidonInheritedEnv(processEnv, { extraAllow: [key] })).not.toHaveProperty(key);
+    expect(filterMyrmidonInheritedEnv(processEnv, { inheritProcessEnv: true })).not.toHaveProperty(key);
+  });
+
   it("keeps allowed base variables, lower-case proxies and locale categories", () => {
     const env = buildMyrmidonRunEnv({ processEnv: SERVER_ENV, extraAllow: [] });
     expect(env).toMatchObject({

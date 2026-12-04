@@ -26,29 +26,30 @@ import { resolveGitHubAppCredential } from "./resolve.js";
 import { configuredGitCommitProfile, exactGitHubRepository, githubAppsFor, githubPatsFor } from "./settings.js";
 import { readGitHubSharedIdentitySettings } from "./store.js";
 
-/** Attach attribution only to an issued, explicitly scoped Git request, outside credential caches. */
-export async function withScopedGitCommitProfile<T extends GitHubCredentialSummary>(
-  db: Db, input: { companyId: string; agentId: string; repository?: string | null; purpose?: "git" }, result: T,
+/** Resolve attribution for the isolated launcher, never for a credential response. */
+export async function resolveScopedGitCommitProfile(
+  db: Db,
+  { companyId, agentId, repository }: Readonly<{ companyId: string; agentId: string; repository: string }>,
+  authorization: Readonly<Pick<GitHubCredentialSummary, "status" | "source" | "repository">>,
 ) {
-  if (input.purpose !== "git" || result.status !== "available" || (result.source !== "app" && result.source !== "pat")) return result;
-  const repository = exactGitHubRepository(input.repository);
-  if (!repository || result.repository?.toLowerCase() !== repository) return result;
-  const profile = configuredGitCommitProfile(input.companyId, input.agentId, repository);
-  if (!profile) return result;
+  if (authorization.status !== "available" || (authorization.source !== "app" && authorization.source !== "pat")) return;
+  if (exactGitHubRepository(repository) !== repository || authorization.repository?.toLowerCase() !== repository) return;
+  const profile = configuredGitCommitProfile(companyId, agentId, repository);
+  if (!profile) return;
   try {
     const [agent] = await db.select({ id: agents.id, role: agents.role, status: agents.status }).from(agents)
-      .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));
-    if (!agent || !isAgentStatusInvokable(agent.status) || agent.role === "viewer") return result;
-    const settings = await readGitHubSharedIdentitySettings(db, input.companyId);
+      .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
+    if (!agent || !isAgentStatusInvokable(agent.status) || agent.role === "viewer") return;
+    const settings = await readGitHubSharedIdentitySettings(db, companyId);
     const apps = githubAppsFor(settings, agent, repository);
     const pats = githubPatsFor(settings, agent.id, repository);
-    if (apps.length + pats.length !== 1 || (result.source === "app" ? apps : pats).length !== 1) return result;
-    return { ...result, gitIdentity: {
+    if (apps.length + pats.length !== 1 || (authorization.source === "app" ? apps : pats).length !== 1) return;
+    return {
       GIT_AUTHOR_NAME: profile.name, GIT_AUTHOR_EMAIL: profile.email,
       GIT_COMMITTER_NAME: profile.name, GIT_COMMITTER_EMAIL: profile.email,
-    } };
+    };
   } catch {
-    return result;
+    return undefined;
   }
 }
 
