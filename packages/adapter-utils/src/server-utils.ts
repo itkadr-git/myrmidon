@@ -5090,6 +5090,11 @@ export async function runChildProcess(
 
         const stdin = child.stdin;
         if ((opts.stdin != null || target.stdinPrefix) && stdin) {
+          stdin.on("error", (err: Error) => {
+            if ((err as NodeJS.ErrnoException).code === "EPIPE") return;
+            onLogError(err, runId, "stdin write failed");
+            reject(new Error(`Failed to write command stdin: ${err.message}`));
+          });
           void spawnPersistPromise.finally(() => {
             if (child.killed || stdin.destroyed) return;
             // myrmidon(OPE-12810): SSH env block first, then the caller's stdin.
