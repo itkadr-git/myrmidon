@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { describe, expect, it } from "vitest";
-import { runChildProcess } from "./server-utils.js";
+import { runChildProcess, runningProcesses } from "./server-utils.js";
 
 describe("runChildProcess stdin errors", () => {
   it("handles EPIPE when the command exits before consuming a large stdin", async () => {
@@ -20,4 +20,32 @@ describe("runChildProcess stdin errors", () => {
     );
     expect(result.exitCode).toBe(0);
   });
+  it("rejects with the original error when stdin fails with non-EPIPE", async () => {
+    const runId = `stdin-eio-${randomUUID()}`;
+    const pending = runChildProcess(
+      runId,
+      process.execPath,
+      ["-e", "process.stdin.resume(); setInterval(() => {}, 1000)"],
+      {
+        cwd: os.tmpdir(),
+        env: {},
+        timeoutSec: 5,
+        graceSec: 1,
+        onLog: async () => {},
+        stdin: "initial-input",
+      },
+    );
+    const running = runningProcesses.get(runId);
+    expect(running).toBeDefined();
+    try {
+      const error = Object.assign(new Error("EIO marker"), { code: "EIO" });
+      running?.child.stdin?.emit("error", error);
+      await expect(pending).rejects.toThrow("Failed to write command stdin: EIO marker");
+    } finally {
+      running?.child.kill("SIGKILL");
+      await pending.catch(() => undefined);
+      runningProcesses.delete(runId);
+    }
+  });
+
 });
