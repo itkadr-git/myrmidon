@@ -2000,6 +2000,20 @@ describe("mapFinalResultForTest", () => {
     expect(result.errorFamily).toBeUndefined();
   });
 
+  it.each([
+    ["Context compression could not bring this session under the model's context window (~316,438 tokens vs 256,000). The provider call was not sent. Start a new session with /new; this session is too large to compress further.", "input_overflow"],
+    ["403 key_model_access_denied", "permanent_config_error"],
+    ["Context compression service unavailable", undefined],
+  ])("classifies a failed gateway turn: %s", (error, family) => {
+    const result = mapFinalResultForTest({
+      terminal: { runId: "failed-turn", status: "failed", payload: { error, model_response_started: false } },
+      outputChunks: [],
+      sessionKey: "route-key",
+      strategy: "issue",
+    });
+    expect(result.errorFamily).toBe(family);
+  });
+
   it("marks a provider input-length rejection as input_overflow, not transient (OPE-6168)", () => {
     const result = mapFinalResultForTest({
       terminal: {
