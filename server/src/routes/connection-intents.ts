@@ -134,6 +134,7 @@ export function runtimeConnectionIntentRoutes(db: Db) {
       ? req.body.repository : null;
     res.json(await resolveGitHubOperationCredentials(db, {
       companyId, agentId, runId, repository,
+      purpose: claims && req.body?.purpose === "git" ? "git" : undefined,
     }));
   });
 

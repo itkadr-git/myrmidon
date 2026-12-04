@@ -180,13 +180,13 @@ export function isMyrmidonRunEnvAllowedKey(
 
 function makeAllowCheck(extraAllow: readonly string[]): (key: string) => boolean {
   const allowed = buildAllowSet(extraAllow);
-  return (key) =>
+  return (key) => key.toUpperCase() !== "MYRMIDON_GIT_COMMIT_PROFILES" && (
     allowed.has(key) ||
     // Windows keeps mixed case names (SystemRoot, windir, ComSpec).
     (process.platform === "win32" && allowed.has(key.toUpperCase())) ||
     MYRMIDON_RUN_ENV_BASE_ALLOW_PREFIXES.some(
       (prefix) => key.startsWith(prefix) || key.startsWith(prefix.toLowerCase()),
-    );
+    ));
 }
 
 /**

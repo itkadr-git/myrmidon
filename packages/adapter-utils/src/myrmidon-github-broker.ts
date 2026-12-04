@@ -62,17 +62,17 @@ function paperclipBrokerCandidateUrls(env) {
   for (const item of extra) push(item);
   return urls;
 }
-async function paperclipRequestBrokerCredentials(env, candidateUrls, limits, repository) {
+async function paperclipRequestBrokerCredentials(env, candidateUrls, limits, repository, purpose) {
   const scope = env.MYRMIDON_GITHUB_BROKER_SCOPE_DIR;
   const singleRequest = Boolean(scope) || env.MYRMIDON_GITHUB_BROKER_SINGLE_REQUEST === '1';
   const requestTimeoutMs = (limits && limits.requestTimeoutMs) || ${GITHUB_BROKER_REQUEST_TIMEOUT_MS};
   const totalTimeoutMs = (limits && limits.totalTimeoutMs) || ${GITHUB_BROKER_TOTAL_TIMEOUT_MS};
   const retryDelayMs = (limits && limits.retryDelayMs) || ${GITHUB_BROKER_CONFLICT_RETRY_DELAY_MS};
-  const body = typeof repository === 'string' && repository ? JSON.stringify({ repository }) : '{}';
+  const body = typeof repository === 'string' && repository ? JSON.stringify({ repository, purpose }) : '{}';
   // myrmidon(OPE-12446): a fresh, in-window cached credential answers this
   // invocation without contacting the broker at all.
   const now = Date.now();
-  const cached = paperclipLoadCachedBrokerCredential(env, repository || '', now);
+  const cached = purpose === 'git' ? null : paperclipLoadCachedBrokerCredential(env, repository || '', now);
   if (cached && paperclipCachedBrokerCredentialIsFresh(cached, now)) {
     return { response: paperclipCachedResponse(cached), tried: [] };
   }

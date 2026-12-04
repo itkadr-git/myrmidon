@@ -308,6 +308,38 @@ export function normalizeGitHubRepository(input: unknown): string | null {
   return `${owner}/${repo}`;
 }
 
+/** Strict broker scope for attribution only; do not change credential matching. */
+export function exactGitHubRepository(input: unknown): string | null {
+  if (typeof input !== "string") return null;
+  const match = /^(?:(?:https:\/\/|ssh:\/\/git@)(?:www\.)?github\.com\/|git@(?:www\.)?github\.com:)?([a-z0-9][a-z0-9-]{0,38}\/[a-z0-9._-]{1,104})$/i.exec(input.trim());
+  return match ? normalizeGitHubRepository(match[1])?.toLowerCase() ?? null : null;
+}
+
+const commitProfileSchema = z.object({
+  companyId: z.string().uuid().transform((id) => id.toLowerCase()),
+  agentId: z.string().uuid().transform((id) => id.toLowerCase()),
+  repository: z.string().regex(/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9._-]{1,100}$/i)
+    .refine((value) => exactGitHubRepository(value) === value.toLowerCase())
+    .transform((value) => value.toLowerCase()),
+  name: z.string().min(1).max(100).refine((value) => value === value.trim() && !/[\x00-\x1f\x7f<>]/.test(value)),
+  email: z.string().max(254).email(),
+}).strict();
+
+/** Read only board-process configuration, never a run's supplied environment. */
+export function configuredGitCommitProfile(companyId: string, agentId: string, repository: string) {
+  const raw = process.env.MYRMIDON_GIT_COMMIT_PROFILES;
+  if (!raw || raw.length > 64 * 1024) return null;
+  try {
+    const parsed = z.array(commitProfileSchema).max(200).safeParse(JSON.parse(raw));
+    if (!parsed.success) return null;
+    const matches = parsed.data.filter((profile) => profile.companyId === companyId.toLowerCase()
+      && profile.agentId === agentId.toLowerCase() && profile.repository === repository);
+    return matches.length === 1 ? matches[0]! : null;
+  } catch {
+    return null;
+  }
+}
+
 function globToRegExp(glob: string): RegExp {
   const body = glob
     .split("*")

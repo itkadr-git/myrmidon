@@ -545,6 +545,56 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(JSON.stringify(await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, input.runId)))).not.toContain(patToken);
   });
 
+  it.each(["pat", "app"] as const)("exports a scoped Git profile only for an explicitly authorized %s operation", async (source) => {
+    const input = await seed();
+    const repository = "owner-a/repo-a";
+    const otherRepository = "owner-a/repo-b";
+    const secretId = await registerApp(input, { appId: "101", key: KEY_A, installationId: "5001", tokenPrefix: "tok-a", repos: [repository, otherRepository] });
+    const { companyId, agentId } = input;
+    const profile = { companyId, agentId, repository, name: "Synthetic Committer", email: "commit@example.invalid" };
+    const app = source === "app" ? [entry(secretId)] : [];
+    if (source === "pat") vaultState.values.set(secretId, "synthetic-pat");
+    const pat = { id: randomUUID(), name: "Scoped PAT", tokenSecretId: secretId, agentIds: [agentId], allowedRepos: [repository, otherRepository] };
+    await writeGitHubSharedIdentitySettings(db, companyId, rules(app, { pats: source === "pat" ? [pat] : [] }));
+
+    const query = { ...input, repository, purpose: "git" as const };
+    expect(await resolveGitHubOperationCredentials(db, query)).not.toHaveProperty("gitIdentity");
+    try {
+      vi.stubEnv("MYRMIDON_GIT_COMMIT_PROFILES", JSON.stringify([profile]));
+      const result = await resolveGitHubOperationCredentials(db, { ...query, repository: "OWNER-A/REPO-A" });
+      expect(result).toMatchObject({ status: "available", source, gitIdentity: {
+        GIT_AUTHOR_NAME: profile.name, GIT_AUTHOR_EMAIL: profile.email,
+        GIT_COMMITTER_NAME: profile.name, GIT_COMMITTER_EMAIL: profile.email,
+      } });
+      expect(result.env.GIT_AUTHOR_NAME).toBe("Agent A");
+      expect(await resolveGitHubOperationCredentials(db, { ...query, purpose: undefined })).not.toHaveProperty("gitIdentity");
+      expect(await resolveGitHubOperationCredentials(db, { ...query, repository: otherRepository })).not.toHaveProperty("gitIdentity");
+      expect(await resolveGitHubOperationCredentials(db, { ...query, repository: `${repository}/extra` })).not.toHaveProperty("gitIdentity");
+      expect(await resolveGitHubOperationCredentials(db, { ...query, repository: null })).not.toHaveProperty("gitIdentity");
+      expect(await resolveGitHubOperationCredentials(db, { ...query, repository: "other-owner/private" }))
+        .toMatchObject({ status: "absent", env: {} });
+      const stored = JSON.stringify(await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, input.runId)));
+      expect(stored).not.toContain(profile.email);
+
+      for (const raw of [JSON.stringify([{ ...profile, agentId: randomUUID() }]), JSON.stringify([{ ...profile, companyId: randomUUID() }]),
+        JSON.stringify([{ ...profile, email: "invalid" }]), JSON.stringify([{ ...profile, repository: "owner-a/*" }]),
+        JSON.stringify([profile, { ...profile, repository: "OWNER-A/REPO-A" }]), "", "{"]) {
+        vi.stubEnv("MYRMIDON_GIT_COMMIT_PROFILES", raw);
+        const fallback = await resolveGitHubOperationCredentials(db, query);
+        expect(fallback).toMatchObject({ status: "available", source, env: { GIT_AUTHOR_NAME: "Agent A" } });
+        expect(fallback).not.toHaveProperty("gitIdentity");
+      }
+
+      vi.stubEnv("MYRMIDON_GIT_COMMIT_PROFILES", JSON.stringify([profile]));
+      await writeGitHubSharedIdentitySettings(db, companyId, rules([entry(secretId)], { pats: [pat] }));
+      const ambiguous = await resolveGitHubOperationCredentials(db, query);
+      expect(ambiguous).toMatchObject({ status: "unavailable", env: {} });
+      expect(ambiguous).not.toHaveProperty("gitIdentity");
+    } finally {
+      vi.stubEnv("MYRMIDON_GIT_COMMIT_PROFILES", undefined);
+    }
+  });
+
   it("fails closed when GitHub refuses, and stays absent outside the rules or without a repository", async () => {
     const input = await seed("designer");
     const secretId = await registerApp(input, { appId: "101", key: KEY_A, installationId: "5001", tokenPrefix: "tok-a", repos: ["owner-a/repo-a"] });

@@ -79,7 +79,7 @@ wrapper and the staged local/SSH launcher.
     repository belongs to one App.
 - **Precedence.** A dedicated (per-agent) OAuth grant, and the run's own
   personal grant, win over an App.
-- **Attribution.** Only the authentication is shared. Author and committer
+- **Default attribution.** Only the authentication is shared. Author and committer
   are the agent: its name and `<agent-slug>@<domain>`, the domain being the
   "Commit email domain" (empty: the reserved placeholder
   `agents.myrmidon.invalid`).
@@ -90,6 +90,32 @@ wrapper and the staged local/SSH launcher.
   token expiry). Failures: `myrmidon.github_app.denied`. The key, the JWT and
   the token are never logged or persisted; GitHub errors are reduced to the
   HTTP status.
+
+## Optional scoped commit attribution
+
+Only the board service operator can configure `MYRMIDON_GIT_COMMIT_PROFILES`.
+It is a JSON array with `companyId` and `agentId` UUIDs, a literal GitHub
+`repository` in `owner/repo` form, and `name` and `email` fields. The same
+name and email apply to the author and committer. Do not put this variable in
+agent settings or runtime environments. Unset it (or set it to `[]`) and
+restart the board service to disable all profiles without changing access rules.
+Invalid configuration or duplicate matching entries fall back to default attribution.
+
+The managed launcher requests attribution for `git commit`, `git commit-tree`,
+and the two `git var` identity checks only when a single origin identifies the
+same GitHub repository as the broker request. The broker requires a run-bound
+capability and an already-authorized PAT or App result. Overlapping PAT and App
+rules still fail closed. The profile does not grant access or replace a credential.
+The launcher does not persist the profile in the credential cache or Git config.
+Commit hooks and other children of the selected Git invocation inherit its environment.
+
+Verify in a test instance with synthetic values and temporary repositories.
+For the allowed agent and repository, run `git var GIT_AUTHOR_IDENT` and
+`git var GIT_COMMITTER_IDENT` through the managed launcher. Both must show
+the configured identity. Repeat from a different authorized repository and
+after disabling the profile: both checks must return to default attribution.
+Verify that denied scopes still cannot obtain a credential. Do not print the
+environment, broker response, or tokens in verification evidence.
 
 ## The vendor cloud connector is off
 

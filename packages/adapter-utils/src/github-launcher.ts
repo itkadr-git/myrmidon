@@ -138,6 +138,36 @@ function sanitizePrCreateBase(args) {
   return result;
 }
 
+// For attribution, use the actual worktree's single origin, not the general
+// credential resolver's heuristic that also scans arbitrary positional args.
+function scopedCommitRepository(args, env) {
+  const prefix = [];
+  let index = 0;
+  while (args[index] === '-C' && args[index + 1]) {
+    prefix.push(args[index], args[index + 1]);
+    index += 2;
+  }
+  const command = args[index];
+  if (command !== 'commit' && command !== 'commit-tree' &&
+      !(command === 'var' && args.length === index + 2 && /^GIT_(AUTHOR|COMMITTER)_IDENT$/.test(args[index + 1]))) return null;
+  try {
+    const result = require('node:child_process').spawnSync(executable,
+      [...prefix, 'config', '--null', '--get-all', 'remote.origin.url'],
+      { env, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    if (result.status !== 0) return null;
+    const [remote, terminator, ...extra] = result.stdout.split('\x00');
+    if (terminator !== '' || extra.length || !/^(?:https:\/\/(?:www\.)?github\.com\/|ssh:\/\/git@(?:www\.)?github\.com\/|git@(?:www\.)?github\.com:)[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9._-]{1,104}$/i.test(remote)) return null;
+    const effective = require('node:child_process').spawnSync(executable,
+      [...prefix, 'remote', 'get-url', '--all', 'origin'],
+      { env, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const repository = paperclipNormalizeRepository(remote);
+    const url = effective.stdout?.trim();
+    if (effective.status !== 0 || !/^https:\/\/(?:www\.)?github\.com\/[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9._-]{1,104}$/i.test(url || '') ||
+        paperclipNormalizeRepository(url)?.toLowerCase() !== repository?.toLowerCase()) return null;
+    return repository;
+  } catch { return null; }
+}
+
 async function main() {
   if (program === 'git') executable = await resolveRealGit();
   let env = { ...process.env };
@@ -161,7 +191,7 @@ async function main() {
   let brokerStatus;
   {
     for (const key of Object.keys(env)) {
-      if (/^(GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|PAPERCLIP_GIT_TOKEN|GIT_AUTHOR_.*|GIT_COMMITTER_.*|GIT_CONFIG_.*|GIT_ASKPASS|SSH_ASKPASS|SSH_AUTH_SOCK|GIT_SSH.*)$/.test(key)) delete env[key];
+      if (/^(GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|PAPERCLIP_GIT_TOKEN|GIT_AUTHOR_.*|GIT_COMMITTER_.*|GIT_CONFIG_.*|GIT_ASKPASS|SSH_ASKPASS|SSH_AUTH_SOCK|GIT_SSH.*|MYRMIDON_GIT_COMMIT_PROFILES)$/.test(key)) delete env[key];
     }
     // myrmidon(GITHUB-SHARED-IDENTITY): the same Git config the bot image
     // installs at /etc/gitconfig — the leading empty helper clears ambient
@@ -204,8 +234,11 @@ async function main() {
     // reach the credential helper; local commands never acquire credentials.
     const acquireEagerly = !scoped || program !== 'git';
     if (acquireEagerly && brokerBaseUrls.length > 0 && env.PAPERCLIP_GITHUB_BROKER_TOKEN) {
-      const repository = paperclipTargetRepository(program, process.argv.slice(2), env, originalPath);
-      const brokerAttempt = await paperclipRequestBrokerCredentials(env, brokerBaseUrls, undefined, repository);
+      const args = process.argv.slice(2);
+      const repository = paperclipTargetRepository(program, args, env, originalPath);
+      const commitRepository = program === 'git' && !scoped && scopedCommitRepository(args, env);
+      const purpose = commitRepository && repository && commitRepository.toLowerCase() === repository.toLowerCase() ? 'git' : undefined;
+      const brokerAttempt = await paperclipRequestBrokerCredentials(env, brokerBaseUrls, undefined, repository, purpose);
       response = brokerAttempt.response;
       brokerStatus = response?.status;
       if (!response || !response.ok) {
@@ -229,6 +262,11 @@ async function main() {
         // staged one that names the repository.
         for (const [key, value] of Object.entries(result.env || {})) {
           if (/^(GH_TOKEN|GITHUB_TOKEN|PAPERCLIP_GIT_TOKEN|GIT_TERMINAL_PROMPT|GIT_AUTHOR_(NAME|EMAIL)|GIT_COMMITTER_(NAME|EMAIL))$/.test(key) && typeof value === 'string') env[key] = value;
+        }
+        const identity = result.gitIdentity;
+        const keys = ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL'];
+        if (purpose === 'git' && identity && keys.every(key => typeof identity[key] === 'string' && identity[key])) {
+          for (const key of keys) env[key] = identity[key];
         }
       }
       }

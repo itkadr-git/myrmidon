@@ -16,11 +16,41 @@
 // The summary is persisted into run_identity_contexts.github and returned to
 // the caller; it never contains the token. The env goes to the caller only.
 
-import type { Db } from "@myrmidon/db";
+import { agents, type Db } from "@myrmidon/db";
+import { isAgentStatusInvokable } from "@myrmidon/shared";
+import { and, eq } from "drizzle-orm";
 import { buildGitAuthInvocation } from "../../services/git-credentials.js";
 import type { GitHubCredentialSummary } from "../../services/github-operation-credentials.js";
 import { secretService } from "../../services/secrets.js";
 import { resolveGitHubAppCredential } from "./resolve.js";
+import { configuredGitCommitProfile, exactGitHubRepository, githubAppsFor, githubPatsFor } from "./settings.js";
+import { readGitHubSharedIdentitySettings } from "./store.js";
+
+/** Attach attribution only to an issued, explicitly scoped Git request, outside credential caches. */
+export async function withScopedGitCommitProfile<T extends GitHubCredentialSummary>(
+  db: Db, input: { companyId: string; agentId: string; repository?: string | null; purpose?: "git" }, result: T,
+) {
+  if (input.purpose !== "git" || result.status !== "available" || (result.source !== "app" && result.source !== "pat")) return result;
+  const repository = exactGitHubRepository(input.repository);
+  if (!repository || result.repository?.toLowerCase() !== repository) return result;
+  const profile = configuredGitCommitProfile(input.companyId, input.agentId, repository);
+  if (!profile) return result;
+  try {
+    const [agent] = await db.select({ id: agents.id, role: agents.role, status: agents.status }).from(agents)
+      .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));
+    if (!agent || !isAgentStatusInvokable(agent.status) || agent.role === "viewer") return result;
+    const settings = await readGitHubSharedIdentitySettings(db, input.companyId);
+    const apps = githubAppsFor(settings, agent, repository);
+    const pats = githubPatsFor(settings, agent.id, repository);
+    if (apps.length + pats.length !== 1 || (result.source === "app" ? apps : pats).length !== 1) return result;
+    return { ...result, gitIdentity: {
+      GIT_AUTHOR_NAME: profile.name, GIT_AUTHOR_EMAIL: profile.email,
+      GIT_COMMITTER_NAME: profile.name, GIT_COMMITTER_EMAIL: profile.email,
+    } };
+  } catch {
+    return result;
+  }
+}
 
 export async function applyGitHubAppIdentity(
   db: Db,

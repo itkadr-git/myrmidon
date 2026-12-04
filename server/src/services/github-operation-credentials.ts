@@ -19,7 +19,7 @@ import {
 } from "./git-credentials.js";
 import { secretService } from "./secrets.js";
 // myrmidon(GITHUB-SHARED-IDENTITY): self-hosted GitHub App identities, chosen by the target repository
-import { applyGitHubAppIdentity } from "../myrmidon/github-shared-identity/broker.js";
+import { applyGitHubAppIdentity, withScopedGitCommitProfile } from "../myrmidon/github-shared-identity/broker.js";
 import { normalizeGitHubRepository, githubAppsFor, githubPatsFor } from "../myrmidon/github-shared-identity/settings.js";
 import { readGitHubSharedIdentitySettings } from "../myrmidon/github-shared-identity/store.js";
 import { onResetGitHubAppTokenCache } from "../myrmidon/github-shared-identity/index.js";
@@ -255,6 +255,7 @@ export async function resolveGitHubOperationCredentials(
     runId: string;
     // myrmidon(GITHUB-SHARED-IDENTITY): `owner/repo` (or a github.com remote) the operation targets
     repository?: string | null;
+    purpose?: "git";
   },
 ) {
   const { run, context } = await captureRunIdentity(db, input);
@@ -301,7 +302,7 @@ export async function resolveGitHubOperationCredentials(
     if (!active) {
       githubCredentialCache.delete(cacheKey);
     } else {
-      return cached.result;
+      return withScopedGitCommitProfile(db, input, cached.result);
     }
   } else if (cached) {
     githubCredentialCache.delete(cacheKey);
@@ -310,12 +311,12 @@ export async function resolveGitHubOperationCredentials(
   // join one in-flight resolution; everyone gets the same token, the broker
   // counter grows only for real resolutions, and no duplicate mint races.
   const inflight = githubCredentialInflight.get(cacheKey);
-  if (inflight) return inflight;
+  if (inflight) return withScopedGitCommitProfile(db, input, await inflight);
   const resolution = resolveGitHubOperationCredentialsUncached(db, input, run, context, cacheKey).finally(() => {
     if (githubCredentialInflight.get(cacheKey) === resolution) githubCredentialInflight.delete(cacheKey);
   });
   githubCredentialInflight.set(cacheKey, resolution);
-  return resolution;
+  return withScopedGitCommitProfile(db, input, await resolution);
 }
 
 async function resolveGitHubOperationCredentialsUncached(
