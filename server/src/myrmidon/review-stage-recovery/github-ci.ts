@@ -384,14 +384,23 @@ async function readHeadCi(input: {
         const suite = asRecord(asRecord(entry)?.check_suite);
         return typeof suite?.id !== "number" || !excludedSuites.has(suite.id);
       });
-      const green = relevant.length > 0 && relevant.every((entry) => {
-        const run = asRecord(entry);
-        return run?.status === "completed" && run.conclusion === "success";
-      });
-      return settledHeadCi(green ? { state: "complete", finalCheckConclusion: "success" } : { state: "pending" });
+      return settledHeadCi(resolveFallbackHeadCi(relevant, headSha));
     }
   }
-  return settledHeadCi({ state: pullRequestHeadCiStateFromAllChecks({ checkRuns: allRunsList }) });
+  return settledHeadCi(resolveFallbackHeadCi(allRunsList, headSha));
+}
+
+/** Without an aggregate check, only the complete exact-head list can certify green. */
+function resolveFallbackHeadCi(checkRuns: readonly unknown[], headSha: string): HeadCiOutcome {
+  const state = pullRequestHeadCiStateFromAllChecks({ checkRuns });
+  if (state !== "complete") return { state };
+  if (checkRuns.some((entry) => asRecord(entry)?.head_sha !== headSha)) {
+    return { state: "unknown", reason: "check_runs:head_mismatch" };
+  }
+  return {
+    state: "complete",
+    finalCheckConclusion: checkRuns.every((entry) => asRecord(entry)?.conclusion === "success") ? "success" : "failure",
+  };
 }
 
 /** The current PR head as GitHub reports it right now; no CI read, cached like the pull read below. */

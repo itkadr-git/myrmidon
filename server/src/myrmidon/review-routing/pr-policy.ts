@@ -209,24 +209,26 @@ export function prRoutingTaskDescription(head: PullRequestHeadState, kind: "revi
 
 /** `head <sha>` spelled out in a verdict (the pre-existing convention of the approval propagation). */
 const REVIEWED_HEAD_EXPLICIT_PATTERN = /\bhead\b[^0-9a-fA-F\n]{0,8}([0-9a-fA-F]{7,40})\b/i;
+/** Full SHA in the dedicated field of the first verdict line, before any rationale. */
+const VERDICT_HEAD_PATTERN = /^(?:APPROVE|REQUEST CHANGES)\s+PR\s+#\d+\s+([0-9a-f]{40})(?=$|[\s:])/i;
 /** A bare commit sha token: 7-40 hex characters not glued to other word characters. */
 const COMMIT_SHA_TOKEN_PATTERN = /(?<![0-9A-Za-z])[0-9a-f]{7,40}(?![0-9A-Za-z])/gi;
 /** Shortest sha prefix that still identifies a head. */
 export const MIN_REVIEWED_HEAD_LENGTH = 7;
 
-/**
- * The head a review verdict declares it covers. The explicit `head <sha>`
- * spelling wins; otherwise the FIRST bare sha token that holds at least one
- * digit and one letter (the reviewers' convention is `APPROVE PR #N <sha>` on
- * the first line; a hex-only English word has no digit, a plain number no
- * letter). No sha is null: a verdict that names no head covers no head.
- */
+function fullVerdictHead(text: string | null | undefined): string | null {
+  return VERDICT_HEAD_PATTERN.exec(text?.split(/\r?\n/, 1)[0] ?? "")?.[1] ?? null;
+}
+
+/** Prefer the first-line SHA field; keep explicit and mixed-token parsing for legacy text. */
 export function declaredReviewedHead(text: string | null | undefined): string | null {
   if (!text) return null;
+  const full = fullVerdictHead(text);
+  if (full) return full;
   const explicit = REVIEWED_HEAD_EXPLICIT_PATTERN.exec(text);
   if (explicit?.[1]) return explicit[1];
   for (const match of text.matchAll(COMMIT_SHA_TOKEN_PATTERN)) {
-    // A sha holds both digits and a-f letters; a plain number or a hex-only word is not one.
+    // Outside the dedicated field, ignore plain numbers and hex-only words.
     if (/[0-9]/.test(match[0]) && /[a-f]/i.test(match[0])) return match[0];
   }
   return null;
@@ -243,6 +245,8 @@ export function reviewedHeadMatches(declared: string | null | undefined, current
 
 /** The approval covers the PR head exactly when the verdict names that head. */
 export function verdictCoversHead(verdict: string | null | undefined, headSha: string | null | undefined): boolean {
+  const full = fullVerdictHead(verdict);
+  if (full) return full.toLowerCase() === headSha?.toLowerCase();
   return reviewedHeadMatches(declaredReviewedHead(verdict), headSha);
 }
 

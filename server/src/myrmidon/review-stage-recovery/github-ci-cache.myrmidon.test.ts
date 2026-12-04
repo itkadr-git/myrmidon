@@ -167,14 +167,14 @@ describe("resolvePullRequestHeadCi: read cache", () => {
       [pullPath(7)]: openPull("abc123"),
       [finalCheckPath("abc123")]: () => json({ check_runs: [] }),
       [latestChecksPath("abc123")]: () =>
-        json({ total_count: 1, check_runs: [{ name: "build", status: "completed", conclusion: "success" }] }),
+        json({ total_count: 1, check_runs: [{ name: "build", head_sha: "abc123", status: "completed", conclusion: "success" }] }),
     });
 
     const first = await readCi(fetch);
     at(120);
     const second = await readCi(fetch);
 
-    expect(first).toEqual({ state: "complete", headSha: "abc123" });
+    expect(first).toEqual({ state: "complete", headSha: "abc123", finalCheckConclusion: "success" });
     expect(second).toEqual(first);
     expect(paths(fetch)).toEqual([
       pullPath(7),

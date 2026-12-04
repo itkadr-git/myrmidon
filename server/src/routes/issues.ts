@@ -56,6 +56,7 @@ import {
 import { readReviewRoutingSettings } from "../myrmidon/review-routing/settings.js";
 import { buildHandoffReviewPolicy, selectHandoffReviewerIds } from "../myrmidon/review-routing/handoff-stage.js";
 import { createPgReviewRoutingStore } from "../myrmidon/review-routing/store.js";
+import { declaredReviewedHead, verdictCoversHead } from "../myrmidon/review-routing/pr-policy.js";
 // myrmidon(OPE-10460): gate REQUEST CHANGES on final CI status for the live PR head.
 import { createReviewHeadFailedChecksResolver, createReviewPullRequestCiResolver, readReviewPullRequestHeadSha } from "../myrmidon/review-stage-recovery/github-ci.js";
 import type { ReviewHeadFailedChecksResolver, ReviewPullRequestCiResolver } from "../myrmidon/review-stage-recovery/github-ci.js";
@@ -3843,9 +3844,20 @@ function logIssueListRequest(input: {
 }
 
 function logReviewWriteCi(input: { issueId: string; runId: string | null | undefined; ci: Awaited<ReturnType<ReviewPullRequestCiResolver>>; diagnostic: { transportCalls: number; budget: { used: number; cap: number; windowMinutes: number } | null } | null }): void {
-  const reason = input.ci.reason?.match(/(?:budget_exhausted|budget_store_unavailable|network_error|http_401|http_403_rate_limited|http_403|http_429_rate_limited|skipped_rate_limited)/)?.[0] ?? null;
+  const reason = input.ci.reason?.match(/(?:head_moved|head_mismatch|budget_exhausted|budget_store_unavailable|network_error|http_401|http_403_rate_limited|http_403|http_404|http_429_rate_limited|skipped_rate_limited)/)?.[0] ?? null;
   const headSha = input.ci.headSha && /^[a-f0-9]{40}$/i.test(input.ci.headSha) ? input.ci.headSha : null;
   logger.info({ issueId: input.issueId, runId: input.runId ?? null, headSha, source: "review-recovery", state: input.ci.state, reason, transportCalls: input.diagnostic?.transportCalls ?? null, budget: input.diagnostic?.budget ?? null }, "review_write_ci_gate");
+}
+
+function assertReviewVerdictHead(comment: string | null | undefined, ci: Awaited<ReturnType<ReviewPullRequestCiResolver>>): void {
+  if (ci.reason?.split(";")[0] === "head_moved") {
+    throw unprocessable("Pull request head changed. Wait for work product sync, review the current head, and resubmit the verdict.");
+  }
+  const firstLine = comment?.split(/\r?\n/, 1)[0];
+  const declared = /^(?:APPROVE|REQUEST CHANGES)\s+PR\s+#\d+\b/i.test(firstLine ?? "") ? declaredReviewedHead(firstLine) : null;
+  if (ci.headSha && declared && !verdictCoversHead(firstLine, ci.headSha)) {
+    throw unprocessable("Review verdict names a superseded pull request head. Review the current head and resubmit the verdict.");
+  }
 }
 
 export function issueRoutes(
@@ -15975,6 +15987,7 @@ export function issueRoutes(
           issueId: existing.id,
         });
         logReviewWriteCi({ issueId: existing.id, runId: actor.runId, ci, diagnostic });
+        assertReviewVerdictHead(commentBody, ci);
         reviewCiAudit = (ci.reason === "budget_exhausted_cached_success" || ci.reason === "budget_exhausted_cached_failure") && transition.decision?.outcome === "changes_requested"
           ? { source: ci.reason, headSha: ci.headSha } : null;
         if (ci.state === "pending" || ci.state === "unknown" || (ci.state === "complete" && ((ci.finalCheckConclusion !== "success" && !(ci.reason === "budget_exhausted_cached_failure" && transition.decision?.outcome === "changes_requested")) || (transition.decision?.outcome === "approved" && ci.reason?.startsWith("budget_exhausted_cached_"))))) {
@@ -17333,6 +17346,7 @@ export function issueRoutes(
                 issueId: lockedExisting.id,
               });
               logReviewWriteCi({ issueId: lockedExisting.id, runId: actor.runId, ci, diagnostic });
+              assertReviewVerdictHead(commentBody, ci);
               reviewCiAudit = (ci.reason === "budget_exhausted_cached_success" || ci.reason === "budget_exhausted_cached_failure") && lockedTransition.decision?.outcome === "changes_requested"
                 ? { source: ci.reason, headSha: ci.headSha } : null;
               if (ci.state === "pending" || ci.state === "unknown" || (ci.state === "complete" && ((ci.finalCheckConclusion !== "success" && !(ci.reason === "budget_exhausted_cached_failure" && lockedTransition.decision?.outcome === "changes_requested")) || (lockedTransition.decision?.outcome === "approved" && ci.reason?.startsWith("budget_exhausted_cached_"))))) {

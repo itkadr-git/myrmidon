@@ -54,7 +54,17 @@ describe("the head a verdict covers", () => {
     );
   });
 
-  it("keeps the explicit `head <sha>` spelling first", () => {
+  it("treats a full SHA in the first-line field as authoritative", () => {
+    const digits = "1".repeat(40);
+    const letters = "A".repeat(40);
+    expect(declaredReviewedHead(`APPROVE PR #2449 ${digits}\nReviewed head ${HEAD}`)).toBe(digits);
+    expect(declaredReviewedHead(`REQUEST CHANGES PR #2449 ${letters}: fix the test`)).toBe(letters);
+    expect(verdictCoversHead(`APPROVE PR #2449 ${letters}`, letters.toLowerCase())).toBe(true);
+    expect(verdictCoversHead(`APPROVE PR #2449 ${letters}`, letters.slice(0, 39))).toBe(false);
+    expect(declaredReviewedHead(`APPROVE PR #2449 ${digits}0`)).toBeNull();
+  });
+
+  it("keeps the explicit `head <sha>` spelling first for legacy text", () => {
     expect(declaredReviewedHead("VERDICT #123: APPROVE (head abc1234)")).toBe("abc1234");
     expect(declaredReviewedHead("ВЕРДИКТ: APPROVE head def567890123456")).toBe("def567890123456");
     expect(declaredReviewedHead("HEAD: 1234567")).toBe("1234567");
