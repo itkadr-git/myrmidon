@@ -83,6 +83,25 @@ repository of each operation**, so the two never mix.
   the token are never logged or persisted; GitHub errors are reduced to the
   HTTP status.
 
+## Repository-scoped PAT commit identity
+
+A board operator with `tools:manage_connections` can configure
+`commitIdentityOverrides` on an existing managed PAT grant through the settings
+API above. Each entry specifies `agentId`, exact `owner/repo`, `name`, and
+`email`; the agent and repository must already be covered by that grant. This
+does not grant access. An inferred task repository alone does not select an
+override. Without a matching override, managed PAT commits use the agent
+identity. Removing the override restores that attribution without changing the
+secret.
+
+For new commits the managed launcher supplies the configured author and
+committer. Ordinary `git commit --amend` retains the historical author; use
+`--reset-author` only when intentionally replacing it. The run's
+`GET /api/myrmidon/companies/:companyId/github-shared-identity/runs/:runId/commit-identity`
+reports what the broker supplied, not what Git stored; check the commit with
+`git log -1 --format='%H | %an <%ae> | %cn <%ce>'`. See the
+[setup guide](https://github.com/itkadr-git/myrmidon/blob/main/doc/github-pat-commit-identity.md).
+
 ## The vendor cloud connector is off
 
 `MYRMIDON_GITHUB_VENDOR_CONNECTOR` (default unset = **off**): while off, new
