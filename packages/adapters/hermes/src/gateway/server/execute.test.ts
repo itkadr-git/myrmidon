@@ -1135,6 +1135,51 @@ describe("execute", () => {
     expect(bodies[2]!.session_id).toBe("paperclip:company:company-1:agent:agent-1:issue:task-B");
   });
 
+  it("dispatches a new monitor route without importing old history and records the gateway session", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const status = new Map<string, Record<string, unknown>>();
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(url)).pathname;
+      if (path === "/v1/runs") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        bodies.push(body);
+        const runId = `run-${bodies.length}`;
+        const fresh = String(body.session_id).endsWith(":g2") &&
+          !body.previous_response_id && !body.conversation_history;
+        status.set(runId, fresh
+          ? { status: "completed", session_id: "canonical-new", usage: { input_tokens: 120 }, output: "done" }
+          : { status: "failed", session_id: "canonical-old", completed: false,
+              error: "Context compression could not bring this session under the model's context window (316438/256000 tokens)." });
+        return Response.json({ run_id: runId, status: "started" });
+      }
+      const run = status.get(path.split("/")[3]!)!;
+      if (path.endsWith("/events")) {
+        const { session_id: _sessionId, ...event } = run;
+        return new Response(sseStream(`event: run.${run.status}\ndata: ${JSON.stringify(event)}\n\n`),
+          { headers: { "content-type": "text/event-stream" } });
+      }
+      return Response.json(run);
+    }));
+    const run = async (generation: number) => {
+      const ctx = makeCtx({ apiBaseUrl: "http://127.0.0.1:8642", token: "fixture-token", sessionGeneration: generation,
+        payloadTemplate: { previous_response_id: "old-response", conversation_history: [{ role: "user", content: "old history" }] } });
+      ctx.runId = `monitor-${generation}`;
+      ctx.context.wakeReason = "issue_monitor_due";
+      return execute(ctx);
+    };
+    const failed = await run(1);
+    const recovered = await run(2);
+    expect(failed.errorFamily).toBe("input_overflow");
+    expect(recovered.exitCode).toBe(0);
+    expect(bodies[1]?.session_id).toBe(`${bodies[0]?.session_id}:g2`);
+    expect(bodies[1]).not.toHaveProperty("previous_response_id");
+    expect(bodies[1]).not.toHaveProperty("conversation_history");
+    expect(recovered.resultJson).toMatchObject({ dispatchedIssueSessionGeneration: 2,
+      canonicalSessionFingerprint: expect.any(String), sessionRouteFingerprint: expect.any(String) });
+    expect(failed.resultJson?.canonicalSessionFingerprint).toEqual(expect.any(String));
+    expect(recovered.resultJson?.canonicalSessionFingerprint).not.toBe(failed.resultJson?.canonicalSessionFingerprint);
+  });
+
   it("renders unchanged wake blocks as revision references and resets after compaction", async () => {
     const description = "stable wake description";
     const fullTaskMarkdown = `Paperclip task context:\n${description}`;

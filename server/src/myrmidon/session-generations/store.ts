@@ -97,6 +97,7 @@ export function createDbSessionGenerationStateReader(db: Db): SessionGenerationS
             eq(heartbeatRuns.companyId, query.companyId),
             eq(heartbeatRuns.agentId, query.agentId),
             or(
+              sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${query.issueId} and ${heartbeatRuns.resultJson} ? 'dispatchedIssueSessionGeneration'`,
               like(heartbeatRuns.sessionIdAfter, `${prefix}%`),
               like(heartbeatRuns.sessionIdBefore, `${prefix}%`),
             ),
@@ -110,6 +111,7 @@ export function createDbSessionGenerationStateReader(db: Db): SessionGenerationS
         createdAt: row.createdAt,
         sessionIdAfter: row.sessionIdAfter,
         sessionIdBefore: row.sessionIdBefore,
+        dispatchedIssueSessionGeneration: (row.resultJson as { dispatchedIssueSessionGeneration?: number } | null)?.dispatchedIssueSessionGeneration,
         resultSummary: readRunSummary(row.resultJson),
       }));
       return reduceSessionGenerationRows({ rows: reduced, sessionKeyPrefix: prefix });

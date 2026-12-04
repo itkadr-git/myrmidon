@@ -307,6 +307,10 @@ function issueIdFromContext(ctx: AdapterExecutionContext): string | null {
   return nonEmpty(ctx.context.taskId) ?? nonEmpty(ctx.context.issueId);
 }
 
+function sessionFingerprint(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 16);
+}
+
 /**
  * The session key strategy a run actually uses.
  *
@@ -746,6 +750,7 @@ function buildRunBody(
   // payloadTemplate — same rule as github_broker (set after the spread;
   // `undefined` deletes a forged value and is dropped by JSON serialization).
   paperclipSkillsField: ReturnType<typeof buildPaperclipSkillsField> = undefined,
+  generatedIssueRoute = false,
 ): {
   body: Record<string, unknown>;
   promptBreakdown: PromptBreakdown;
@@ -808,6 +813,8 @@ function buildRunBody(
   if (runKeyEnv && !modelCredential) throw new Error("Run gateway credential is unavailable");
   const body: Record<string, unknown> = {
     ...payloadTemplate,
+    // A previous response can import old history even when session_id wins routing.
+    ...(generatedIssueRoute ? { previous_response_id: undefined, conversation_history: undefined } : {}),
     input,
     instructions,
     ...(sessionKey ? { session_id: sessionKey } : {}),
@@ -2469,6 +2476,9 @@ export function mapFinalResultForTest(input: {
   const failedBeforeModel = isFailed && !modelResponseStarted;
 
   const isCooldown = isCooldownOrRateLimit(payload, errorMessage);
+  const overflow = mapped.errorCode === "hermes_gateway_run_failed"
+    ? classifyInputOverflow(rawErrorMessage)
+    : null;
   // myrmidon(RECOVERY-HERMES-GATEWAY): see the signature constant above — a
   // failed turn whose message carries the upstream-connection signature is
   // transient, so it is marked for a bounded retry. Any other failed turn
@@ -2478,7 +2488,9 @@ export function mapFinalResultForTest(input: {
   // casing varies with the gateway version), so recovery blocks the issue
   // instead of retrying the same 403.
   const errorFamily =
-    mapped.errorCode === "hermes_gateway_run_failed" &&
+    overflow?.provider === "hermes"
+      ? "input_overflow"
+      : mapped.errorCode === "hermes_gateway_run_failed" &&
     providerErrorAsContent
       ? "transient_upstream"
       : mapped.errorCode === "hermes_gateway_run_failed" &&
@@ -2487,12 +2499,10 @@ export function mapFinalResultForTest(input: {
         ? "transient_upstream"
       : mapped.errorCode === "hermes_gateway_run_failed" &&
           errorMessage !== null &&
-          errorMessage
-            .toLowerCase()
-            .includes(HERMES_GATEWAY_KEY_NOT_ALLOWED_SIGNATURE)
+          (errorMessage.toLowerCase().includes(HERMES_GATEWAY_KEY_NOT_ALLOWED_SIGNATURE) ||
+            /\bkey_model_access_denied\b/i.test(errorMessage))
         ? "permanent_config_error"
-        : mapped.errorCode === "hermes_gateway_run_failed" &&
-            classifyInputOverflow(errorMessage)
+        : overflow
           ? "input_overflow"
           : isCooldown
             ? "provider_quota"
@@ -3308,7 +3318,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     }
   }
 
-  const body = buildRunBody(ctx, sessionKey, agentInstructionsBundle, idempotencyKey, paperclipSkillsField);
+  const body = buildRunBody(ctx, sessionKey, agentInstructionsBundle, idempotencyKey, paperclipSkillsField,
+    strategy === "issue" && Boolean(issueIdFromContext(ctx)) && sessionGeneration > 1);
   // myrmidon(1.6.5 PROMPT-BUDGET A): the per-section prompt-token breakdown
   // of the request body. Recorded on every return path's resultJson so the
   // server can persist it into heartbeat_runs.usageJson.promptBreakdown even
@@ -3382,6 +3393,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       eventReconnectMs: reconnectMs,
       sessionKeyStrategy: strategy,
       hasSessionKey: Boolean(sessionKey),
+      ...(sessionKey ? { sessionRouteFingerprint: sessionFingerprint(sessionKey) } : {}),
       // myrmidon(PERF-DIET-K): only reported once there is something to see —
       // generation 1 is the ordinary, unsuffixed session.
       ...(sessionGeneration > 1 ? { sessionGeneration } : {}),
@@ -3899,6 +3911,26 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     wakeBlockDigests: body.wakeBlockDigests,
     ...(runGuardHint ? { runGuardHint } : {}),
   });
+  let terminalSessionId = extractSessionId(outcome.payload);
+  // The terminal SSE can omit session_id. Read the gateway's status record,
+  // never infer the canonical ID from the requested route.
+  if (!terminalSessionId && strategy === "issue" && outcome.eventName?.startsWith("run.")) {
+    try {
+      const status = await fetchJson(apiUrl(baseUrl, `/v1/runs/${encodeURIComponent(outcome.runId)}`), {
+        method: "GET", headers: eventHeaders, signal: AbortSignal.timeout(1_000),
+      });
+      if (extractStatus(status) === outcome.status) terminalSessionId = extractSessionId(status);
+    } catch { /* Missing evidence does not change the terminal outcome. */ }
+  }
+  if (strategy === "issue" && issueIdFromContext(ctx)) {
+    finalResult.sessionParams = { ...finalResult.sessionParams, dispatchedIssueSessionGeneration: sessionGeneration };
+  }
+  finalResult.resultJson = {
+    ...finalResult.resultJson,
+    ...(sessionKey ? { sessionRouteFingerprint: sessionFingerprint(sessionKey) } : {}),
+    ...(strategy === "issue" && issueIdFromContext(ctx) ? { dispatchedIssueSessionGeneration: sessionGeneration } : {}),
+    ...(terminalSessionId ? { canonicalSessionFingerprint: sessionFingerprint(terminalSessionId) } : {}),
+  };
   // myrmidon(MEMORY-CENTRAL-B): remember this turn in the central store once
   // the run reached a terminal outcome (whatever it was — a failed turn's
   // output is history too). Only the run's own final output is stored; the

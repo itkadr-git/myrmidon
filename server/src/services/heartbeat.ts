@@ -105,7 +105,7 @@ import {
 import {
   buildInputOverflowAttentionComment,
   countConsecutiveInputOverflowFailures,
-  countInputOverflowFailures,
+  readOverflowSessionGeneration,
   decideInputOverflowAction,
   detectInputOverflowRun,
   readInputOverflowMaxFailures,
@@ -1116,7 +1116,7 @@ import {
 // myrmidon(PERF-DIET-K): issue-scoped session generations for the container
 // Hermes gateway — one task's session key gains a `:g<N>` once it passes its
 // age/activity threshold, so the task's Hermes state stays bounded
-import { resolveHeartbeatSessionGeneration } from "../myrmidon/session-generations/index.js";
+import { resolveHeartbeatSessionGeneration, resolveIssueRouteGeneration } from "../myrmidon/session-generations/index.js";
 import { getIdleStopService } from "../myrmidon/idle-stop-startup.js";
 // myrmidon(1.6.5 RUN-PRIORITY A): queued runs start by role/issue/release
 // weight with aging; the settings live-refresh per pass (runtime-limits pattern).
@@ -17874,8 +17874,8 @@ export function heartbeatService(
         .set({ resultJson: { ...resultJson, errorFamily: "input_overflow" } })
         .where(eq(heartbeatRuns.id, run.id));
     }
-    if (taskKey) {
-      await clearTaskSessions(run.companyId, agent.id, { taskKey });
+    if (taskKey && !(agent.adapterType === "hermes_gateway" && issueId)) {
+      await clearTaskSessions(run.companyId, agent.id, { taskKey, adapterType: agent.adapterType, expectedRunId: run.id });
     }
     if (!issueId) return { action: "fresh_session" as const };
 
@@ -29658,24 +29658,19 @@ export function heartbeatService(
         }
       }
 
-      // myrmidon(OPE-6168): adapters that keep a provider-side session keyed by
-      // issue (hermes_gateway) start a new generation after an input-overflow
-      // failure: generation 1 is the unsuffixed key, each overflow adds one.
-      const inputOverflowFailures = issueId
-        ? await countInputOverflowFailures(db, {
+      const configuredStrategy = readNonEmptyString(runtimeConfig.sessionKeyStrategy)?.toLowerCase();
+      const issueRoute = agent.adapterType === "hermes_gateway" && issueId &&
+        configuredStrategy !== "run" && configuredStrategy !== "none" &&
+        (configuredStrategy !== "agent" || runtimeConfig.developerOnlyTaskSession === true);
+      const overflow = issueRoute && issueId
+        ? await readOverflowSessionGeneration(db, {
             companyId: agent.companyId,
             agentId: agent.id,
             issueId,
-          }).catch(() => 0)
-        : 0;
-      if (inputOverflowFailures > 0) {
-        runtimeConfig = {
-          ...runtimeConfig,
-          // Stacked on top of the PERF-DIET-K generation above (integration of
-          // #921 + #903): every recorded overflow moves the key one generation on.
-          sessionGeneration: Math.max(Number(runtimeConfig.sessionGeneration) || 1, 1) + inputOverflowFailures,
-        };
-      }
+          })
+        : { next: 1, legacy: 0 };
+      const thresholdGeneration = Math.max(Number(runtimeConfig.sessionGeneration) || 1, 1);
+      if (issueRoute) runtimeConfig.sessionGeneration = resolveIssueRouteGeneration({ thresholdGeneration, overflow });
 
       // myrmidon(OPE-6168): check the model input limit before the run is sent.
       // The limit comes from the model catalog (or an agent override) and rides
@@ -29691,7 +29686,7 @@ export function heartbeatService(
           issueId: issueId ?? null,
           runId: run.id,
           adapterConfig: runtimeConfig,
-          overflowFailures: inputOverflowFailures,
+          overflowFailures: overflow.legacy,
         });
         if (inputLimitPlan.hint) {
           runtimeConfig = {
@@ -29699,23 +29694,10 @@ export function heartbeatService(
             [INPUT_LIMIT_CONFIG_KEY]: inputLimitPlan.hint,
           };
         }
-        // Stacked on top of the PERF-DIET-K generation and the overflow bumps
-        // applied above (integration of #921 + #903 + #950): the plan's
-        // generation is 1 + overflow failures + recorded fresh-session resets
-        // (+1 for this run's reset), so the part that is the pre-check's own
-        // (resets) is added to the generation already on the config. A max()
-        // here would swallow the reset whenever the PERF-DIET-K base is
-        // already ahead; adding keeps the key strictly moving on.
-        const inputLimitBumps = Math.max(
-          inputLimitPlan.generation - 1 - inputOverflowFailures,
-          0,
-        );
-        if (inputLimitBumps > 0) {
-          runtimeConfig = {
-            ...runtimeConfig,
-            sessionGeneration: Math.max(Number(runtimeConfig.sessionGeneration) || 1, 1) + inputLimitBumps,
-          };
-        }
+        if (issueRoute) runtimeConfig.sessionGeneration = resolveIssueRouteGeneration({
+          thresholdGeneration, overflow, legacyResets: inputLimitPlan.priorResets,
+          preflightRoute: inputLimitPlan.routeGeneration, reset: inputLimitPlan.decision.reset,
+        });
         if (inputLimitPlan.decision.reset) {
           runtimeSessionIdForAdapter = null;
           runtimeSessionParamsForAdapter = null;
@@ -29735,12 +29717,21 @@ export function heartbeatService(
                 expectedTokens: inputLimitPlan.decision.expectedTokens,
                 budgetTokens: inputLimitPlan.decision.budgetTokens,
                 generation: inputLimitPlan.generation,
+                ...(issueRoute ? { routeGeneration: runtimeConfig.sessionGeneration } : {}),
               },
             },
           });
         }
       } catch (err) {
         logger.warn({ err, runId: run.id }, "failed to apply the model input-limit pre-check");
+      }
+
+      if (issueRoute && Number(runtimeConfig.sessionGeneration) > 1 &&
+          runtimeSessionParamsForAdapter?.dispatchedIssueSessionGeneration !== runtimeConfig.sessionGeneration) {
+        runtimeSessionIdForAdapter = null;
+        runtimeSessionParamsForAdapter = null;
+        previousSessionDisplayId = null;
+        delete executionContinuation?.resumeDelta;
       }
 
       if (managedAiRuntime) {
@@ -32809,6 +32800,7 @@ export function heartbeatService(
                 errorMessage: runErrorMessage,
               }) ||
               isWorkspaceSyncConflictFailure(adapterResult.errorMessage) ||
+              adapterErrorFamily === "input_overflow" ||
               isContextWindowError(runErrorMessage)),
           wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
         });
@@ -32817,7 +32809,10 @@ export function heartbeatService(
         // agent failure. Drop the saved session for this task key so the next
         // heartbeat starts a fresh session instead of the agent sitting in the
         // sticky error state a smaller model's window would otherwise cause.
-        if (outcome === "failed" && taskKey && isContextWindowError(runErrorMessage)) {
+        if (outcome === "failed" && taskKey &&
+            adapterErrorFamily !== "permanent_config_error" &&
+            !(agent.adapterType === "hermes_gateway" && issueId && adapterErrorFamily === "input_overflow") &&
+            isContextWindowError(runErrorMessage)) {
           try {
             await clearTaskSessions(agent.companyId, agent.id, {
               taskKey,
