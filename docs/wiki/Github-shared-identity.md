@@ -221,9 +221,15 @@ is an error and no token is issued. The key is read as the system consumer
 gate says that the board has no access to the repository and asks to configure
 a GitHub App or PAT, instead of saying the PR is not merged yet.
 
+## Repository-scoped PAT commit identity
+
+This applies only after an operator deploys a version that includes the feature; a release candidate tag alone does not mean it is deployed. A board operator with `tools:manage_connections` can set `pats[].commitIdentityOverrides` on an existing PAT grant for an exact authorized `agentId` and `owner/repo`. Each entry has `agentId`, `repository`, `name` and `email`. It changes author and committer for new managed commits when that grant is selected; it does not grant GitHub access. An inferred task repository alone is insufficient. Remove the entry to restore agent attribution without changing the secret. Normal `git commit --amend` retains the author; use `--reset-author` only when intentionally replacing it. The [setup guide](https://github.com/itkadr-git/myrmidon/blob/main/doc/github-pat-commit-identity.md) explains the settings API and how to compare the broker's recorded identity with the identity stored by Git.
+
 ## Review CI evidence and diagnostics
 
-The review gate may reuse a fresh server-fetched authoritative terminal `CI result` only for the same company, repository, PR and exact known head. Check events invalidate cached evidence. Stale, pending, changed-head or missing-head evidence and untrusted comments do not establish green CI; an unknown result is not a pass. A completed failure remains a failure. Distinguish budget denial from `network_error` in diagnostics; both may be reported together. See the [operator guide](https://github.com/itkadr-git/myrmidon/blob/main/docs/myrmidon/guides/github-shared-identity.md) and [PR #4547](https://github.com/itkadr-git/myrmidon/pull/4547).
+Review admission reads the PR head and its CI from GitHub fresh on every call; it does not admit a stored verdict. If the reviewed head is known and has moved, admission returns `head_moved` before reading CI. Monitor, wake and sweep reads can use the process cache or matching stored evidence.
+
+A non-admission reader may reuse a fresh server-fetched authoritative terminal `CI result` only for the same company, repository, PR and exact known head. Check events invalidate cached evidence. Stale, pending, changed-head or missing-head evidence and untrusted comments do not establish green CI; an unknown result is not a pass. A completed failure remains a failure. Distinguish budget denial from `network_error` in diagnostics; both may be reported together. See the [operator guide](https://github.com/itkadr-git/myrmidon/blob/main/docs/myrmidon/guides/github-shared-identity.md) and [PR #4547](https://github.com/itkadr-git/myrmidon/pull/4547).
 
 ## CI and pull-request events from the App (webhook)
 
