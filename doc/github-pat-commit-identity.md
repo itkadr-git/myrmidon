@@ -1,0 +1,9 @@
+# Repository-scoped commit identity for managed GitHub PAT grants
+
+Use the existing board GitHub Shared Identity settings API. Read the current settings with `GET /api/myrmidon/companies/{companyId}/github-shared-identity`. A board operator with `tools:manage_connections` can replace the settings with `PUT` on the same path. Preserve the existing settings and grant fields (omit the response wrapper and `version` from the PUT body). On the existing PAT entry, set `commitIdentityOverrides` to an array of objects with `agentId`, `repository`, `name`, and `email`. For Radioplan, use `itkadr-git/radioplan`, `ItKadr`, and `itkadr-git@users.noreply.github.com` for the intended agent only.
+
+Each entry names an exact repository and an agent already covered by that PAT grant. It cannot grant access. The broker still checks the run policy, credential precedence, grant and secret before assigning identity. An inferred task repository alone is insufficient to apply an override. Delete the override to restore agent attribution without changing the authentication secret. The settings response contains secret references, not PAT values.
+
+After a managed operation, `GET /api/myrmidon/companies/{companyId}/github-shared-identity/runs/{runId}/commit-identity` returns the last recorded managed shared identity and repository for the run's active context, or `commitIdentity: null` if none is recorded. This reports what the broker supplied, not what Git stored; confirm stored attribution with `git log -1 --format='%H | %an <%ae> | %cn <%ce>'`.
+
+A new commit uses the configured author and committer. A normal `git commit --amend` retains the historical author; use `--reset-author` only when intentionally replacing it. Verify changes in a scratch repository with no push and synthetic test credentials.
