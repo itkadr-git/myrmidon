@@ -99,7 +99,7 @@ index c075858..89b91c6 100644
 +    req: _PreparedAuxRequest, main_runtime: Optional[Dict[str, Any]], *, messages: list,
 +    temperature: Optional[float], max_tokens: Optional[int], route_info: Optional[Dict[str, str]],
 +) -> Any:
-+    """Use only the active snapshot, not task or provider discovery. None means no distinct HTTP route."""
++    """myrmidon(G1): use only the active snapshot. None means no distinct HTTP route."""
 +    from hermes_cli.route_identity import normalize_route_base_url
 +
 +    runtime = _normalize_main_runtime(main_runtime or {})

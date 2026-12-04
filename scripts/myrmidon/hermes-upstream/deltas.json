@@ -648,6 +648,21 @@
       }
     },
     {
+      "id": "38-compression-active-main-fallback",
+      "kind": "patch",
+      "patch": "docker/bot-runtime/patches/38-compression-active-main-fallback.patch",
+      "files": ["agent/anthropic_adapter.py", "agent/auxiliary_client.py", "agent/context_compressor.py", "agent/conversation_compression.py"],
+      "reason": "After auxiliary compression receives 403 key_model_access_denied, retry once on the distinct active main HTTP route without re-resolving auxiliary settings. Keep history if the retry cannot produce a usable summary (OPE-15732).",
+      "dropCondition": "Upstream bounds this retry to one request on the distinct active main route and preserves history on terminal failure.",
+      "offer": null,
+      "offerNote": "Not offered yet.",
+      "probe": {
+        "source": "hermes",
+        "path": "agent/auxiliary_client.py",
+        "upstreamMarker": "_retry_compression_on_active_main"
+      }
+    },
+    {
       "id": "36-content-filter-retry",
       "kind": "patch",
       "patch": "docker/bot-runtime/patches/36-content-filter-retry.patch",
