@@ -56,7 +56,7 @@ import {
 import { readReviewRoutingSettings } from "../myrmidon/review-routing/settings.js";
 import { buildHandoffReviewPolicy, selectHandoffReviewerIds } from "../myrmidon/review-routing/handoff-stage.js";
 import { createPgReviewRoutingStore } from "../myrmidon/review-routing/store.js";
-import { declaredReviewedHead, reviewedHeadMatches } from "../myrmidon/review-routing/pr-policy.js";
+import { declaredReviewedHead, verdictCoversHead } from "../myrmidon/review-routing/pr-policy.js";
 // myrmidon(OPE-10460): gate REQUEST CHANGES on final CI status for the live PR head.
 import { createReviewHeadFailedChecksResolver, createReviewPullRequestCiResolver, readReviewPullRequestHeadSha } from "../myrmidon/review-stage-recovery/github-ci.js";
 import type { ReviewHeadFailedChecksResolver, ReviewPullRequestCiResolver } from "../myrmidon/review-stage-recovery/github-ci.js";
@@ -3855,7 +3855,7 @@ function assertReviewVerdictHead(comment: string | null | undefined, ci: Awaited
   }
   const firstLine = comment?.split(/\r?\n/, 1)[0];
   const declared = /^(?:APPROVE|REQUEST CHANGES)\s+PR\s+#\d+\b/i.test(firstLine ?? "") ? declaredReviewedHead(firstLine) : null;
-  if (ci.headSha && declared && !reviewedHeadMatches(declared, ci.headSha)) {
+  if (ci.headSha && declared && !verdictCoversHead(firstLine, ci.headSha)) {
     throw unprocessable("Review verdict names a superseded pull request head. Review the current head and resubmit the verdict.");
   }
 }
