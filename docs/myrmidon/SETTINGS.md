@@ -2603,8 +2603,9 @@ same fallback the feed itself applies.
 | Variable | Function | Default | What it does | How to disable / special |
 |---|---|---|---|---|
 | `MYRMIDON_GITHUB_VENDOR_CONNECTOR` | GITHUB-SHARED-IDENTITY (T3) | unset (**off**) | Instance-wide switch of the vendor's cloud GitHub connector (OAuth through the vendor's GitHub App, `github.code` connector profile). Off (default): new managed GitHub connections and their OAuth start are refused (`github_vendor_connector_disabled`), and existing vendor-connector connections are ignored by the credential resolver (shell git/gh, the run broker, workspace git) — the instance uses the self-hosted GitHub Apps registered in Company settings → Shared GitHub authorization | `1`/`true`/`yes`/`on` — emergency enable of the vendor path. Any other value or unset — off. Read on every call; a change takes effect on process restart |
+| `MYRMIDON_GIT_COMMIT_PROFILES` | Scoped Git commit attribution | unset (**off**) | Board service environment only: optional JSON array of profiles keyed by the exact company, agent and canonical GitHub repository. Applies only to an authorized Git operation using a shared PAT or App. It does not grant access or choose credentials. | Remove from the board service environment and restart the service. See [configuration and verification](guides/github-shared-identity.md#optional-scoped-commit-attribution). |
 
-Everything else is runtime-changeable per company. Company settings →
+Shared credential authorization is runtime-changeable per company. Company settings →
 "Shared GitHub authorization" (`GET`/`PUT /api/myrmidon/companies/:companyId/github-shared-identity`;
 GET: board with company access, PUT: board with `tools:manage_connections`)
 edits `instance_settings.general.myrmidonGithubSharedIdentity[companyId]`:

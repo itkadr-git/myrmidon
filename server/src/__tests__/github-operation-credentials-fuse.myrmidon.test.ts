@@ -31,7 +31,8 @@ vi.mock("../services/git-credentials.js", () => ({
 }));
 
 const applyGitHubAppIdentity = vi.fn();
-vi.mock("../myrmidon/github-shared-identity/broker.js", () => ({
+vi.mock(import("../myrmidon/github-shared-identity/broker.js"), async (importOriginal) => ({
+  ...await importOriginal(),
   applyGitHubAppIdentity: (...args: unknown[]) => applyGitHubAppIdentity(...args),
 }));
 

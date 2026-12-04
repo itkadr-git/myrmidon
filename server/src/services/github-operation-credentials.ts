@@ -95,19 +95,9 @@ async function inferRunRepository(
 const GITHUB_CREDENTIAL_CACHE_TTL_MS = 50 * 60 * 1000; // ~50 minutes
 const GITHUB_CREDENTIAL_CACHE_EXPIRY_MARGIN_MS = 5 * 60 * 1000;
 
-interface CachedGitHubCredentialResult {
+interface CachedGitHubCredentialResult extends GitHubCredentialSummary {
   identityContextId: string | null;
   revision: number | null;
-  status: GitHubCredentialSummary["status"];
-  source?: GitHubCredentialSummary["source"];
-  repository?: string;
-  login?: string;
-  connectionId?: string | null;
-  grantId?: string | null;
-  authenticationMode?: string;
-  commitIdentity?: GitHubCredentialSummary["commitIdentity"];
-  expiresAt?: string;
-  reason?: string;
   env: Record<string, string>;
 }
 

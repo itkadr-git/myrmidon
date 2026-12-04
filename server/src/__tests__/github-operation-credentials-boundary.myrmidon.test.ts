@@ -7,7 +7,10 @@ vi.mock("../services/git-credentials.js", () => ({
   resolveManagedGitHubCredential: vi.fn(),
   buildGitAuthInvocation: vi.fn((credential: { token: string }) => ({ env: { GH_TOKEN: credential.token } })),
 }));
-vi.mock("../myrmidon/github-shared-identity/broker.js", () => ({ applyGitHubAppIdentity: vi.fn() }));
+vi.mock(import("../myrmidon/github-shared-identity/broker.js"), async (importOriginal) => ({
+  ...await importOriginal(),
+  applyGitHubAppIdentity: vi.fn(),
+}));
 vi.mock("../myrmidon/github-shared-identity/store.js", () => ({ readGitHubSharedIdentitySettings: vi.fn().mockResolvedValue({ enabled: false }) }));
 
 import { captureRunIdentity } from "../services/run-identity.js";
