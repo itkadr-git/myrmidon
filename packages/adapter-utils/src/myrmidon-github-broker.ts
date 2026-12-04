@@ -401,16 +401,44 @@ function paperclipRepositoryFromPositional(args) {
   return null;
 }
 
+function paperclipGhApiEndpoint(args) {
+  const valued = new Set([
+    '--cache', '--field', '--header', '--hostname', '--input', '--jq',
+    '--method', '--preview', '--raw-field', '--template',
+  ]);
+  const shortValued = new Set(['F', 'H', 'q', 'X', 'p', 'f', 't']);
+  const switches = new Set([
+    '--allow-escape-sequences', '--help', '--include', '--paginate', '--silent', '--slurp', '--verbose',
+  ]);
+  for (let index = 1; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--') return args[index + 1] ?? '';
+    if (!arg.startsWith('-') || arg === '-') return arg;
+    if (arg.startsWith('--')) {
+      const equals = arg.indexOf('=');
+      const flag = equals < 0 ? arg : arg.slice(0, equals);
+      if (valued.has(flag)) { if (equals < 0) index++; continue; }
+      if (switches.has(flag)) continue;
+      return '';
+    }
+    // Short switches can be grouped; a value-taking shorthand consumes the rest.
+    for (let offset = 1; offset < arg.length; offset++) {
+      const flag = arg[offset];
+      if (shortValued.has(flag)) { if (offset === arg.length - 1) index++; break; }
+      if (flag !== 'i' && flag !== 'h') return '';
+      if (arg[offset + 1] === '=') break;
+    }
+  }
+  return '';
+}
+
 function paperclipTargetRepository(program, args, env, originalPath) {
   if (program === 'gh') {
     const explicit = paperclipRepositoryFromArgs(args) ?? (env.GH_REPO || null);
     if (explicit) return paperclipNormalizeRepository(explicit);
     if (args[0] === 'api') {
-      for (const arg of args.slice(1)) {
-        if (arg === '--') break;
-        const match = /^\/?repos\/([^/?#]+)\/([^/?#]+)/.exec(arg);
-        if (match) return paperclipNormalizeRepository(match[1] + '/' + match[2]);
-      }
+      const match = /^\/?repos\/([^/?#]+)\/([^/?#]+)/.exec(paperclipGhApiEndpoint(args));
+      if (match) return paperclipNormalizeRepository(match[1] + '/' + match[2]);
     }
     const positional = paperclipRepositoryFromPositional(args);
     if (positional) return positional;
