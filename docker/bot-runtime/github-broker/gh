@@ -181,13 +181,35 @@ function repoFromArgs(args) {
 // `gh api repos/OWNER/REPO/...` names its repository in the endpoint.
 function repoFromApiEndpoint(args) {
   if (args[0] !== "api") return null;
-  for (const arg of args.slice(1)) {
-    if (arg === "--") break;
-    if (arg.startsWith("-")) continue;
-    const match = /^\/?repos\/([^/?#]+)\/([^/?#]+)/.exec(arg);
-    if (match) return normalizeRepository(`${match[1]}/${match[2]}`);
+  const valued = new Set([
+    "--cache", "--field", "--header", "--hostname", "--input", "--jq",
+    "--method", "--preview", "--raw-field", "--template",
+  ]);
+  const shortValued = new Set(["F", "H", "q", "X", "p", "f", "t"]);
+  const switches = new Set([
+    "--allow-escape-sequences", "--help", "--include", "--paginate", "--silent", "--slurp", "--verbose",
+  ]);
+  let endpoint = "";
+  for (let index = 1; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === "--") { endpoint = args[index + 1] ?? ""; break; }
+    if (!arg.startsWith("-") || arg === "-") { endpoint = arg; break; }
+    if (arg.startsWith("--")) {
+      const equals = arg.indexOf("=");
+      const flag = equals < 0 ? arg : arg.slice(0, equals);
+      if (valued.has(flag)) { if (equals < 0) index++; continue; }
+      if (switches.has(flag)) continue;
+      break;
+    }
+    for (let offset = 1; offset < arg.length; offset++) {
+      const flag = arg[offset];
+      if (shortValued.has(flag)) { if (offset === arg.length - 1) index++; break; }
+      if (flag !== "i" && flag !== "h") { endpoint = ""; break; }
+      if (arg[offset + 1] === "=") break;
+    }
   }
-  return null;
+  const match = /^\/?repos\/([^/?#]+)\/([^/?#]+)/.exec(endpoint);
+  return match ? normalizeRepository(`${match[1]}/${match[2]}`) : null;
 }
 
 // Only known gh options may precede the first repository positional.

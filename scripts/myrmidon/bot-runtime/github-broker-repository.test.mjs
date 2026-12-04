@@ -277,6 +277,7 @@ describe("docker/bot-runtime/github-broker/gh", () => {
       { args: ["repo", "view", "owner/target", "-R", "owner/override"], expected: "owner/override" },
       { args: ["repo", "clone", "owner/target"], env: { GH_REPO: "owner/override" }, expected: "owner/override" },
       { args: ["api", "repos/owner/target/pulls"], expected: "owner/target" },
+      { args: ["api", "--input", "repos/fixtures/payloads/body.json", "repos/example/widgets/issues"], expected: "example/widgets" },
       { args: ["repo", "view", "--", "owner/target.git"], expected: "owner/target" },
       { args: ["repo", "clone", "github.com/owner/target"], expected: "owner/target" },
       { args: ["repo", "clone", "owner/target", "origin/main"], expected: "owner/target" },
