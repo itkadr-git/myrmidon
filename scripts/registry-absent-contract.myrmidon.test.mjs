@@ -33,8 +33,8 @@ if (!entry) process.exit(99);
       await new Promise(resolve => setTimeout(resolve, 10));
     }
   }
-  if (entry.signal) fs.writeFileSync(path.join(process.env.FIXTURE, entry.signal), '');
   fs.appendFileSync(process.env.FINISHED, args[1] + '\\n');
+  if (entry.signal) fs.writeFileSync(path.join(process.env.FIXTURE, entry.signal), '');
   process.stdout.write(entry.output);
   process.exitCode = entry.status || 0;
 })();
