@@ -1,0 +1,311 @@
+diff --git a/agent/anthropic_adapter.py b/agent/anthropic_adapter.py
+index 82e4ca4..0ffd9b7 100644
+--- a/agent/anthropic_adapter.py
++++ b/agent/anthropic_adapter.py
+@@ -760,7 +760,7 @@ def _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on
+ 
+ def create_anthropic_message(
+     client: Any, api_kwargs: dict, *, log_prefix: str = "", prefer_stream: bool = True,
+-    on_stream_event=None, on_response=None,
++    on_stream_event=None, on_response=None, can_fallback_from_stream=None,
+ ) -> Any:
+     """Create an Anthropic message, aggregating via stream when available. Some Anthropic-compatible
+     gateways are SSE-only and answer ``create()`` with ``text/event-stream``, which the SDK surfaces
+@@ -779,7 +779,8 @@ def create_anthropic_message(
+         except TimeoutError:
+             raise
+         except Exception as exc:
+-            if not _is_stream_unavailable_error(exc):
++            if (not _is_stream_unavailable_error(exc)
++                    or (can_fallback_from_stream is not None and not can_fallback_from_stream(exc))):
+                 raise
+             logger.debug(
+                 "%sAnthropic Messages stream unavailable; falling back to messages.create(): %s", log_prefix, exc
+diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
+index c075858..89b91c6 100644
+--- a/agent/auxiliary_client.py
++++ b/agent/auxiliary_client.py
+@@ -1792,6 +1792,7 @@ class _AnthropicCompletionsAdapter:
+             # substantive payloads so keepalives can't hold a stalled summary open. None keeps
+             # the fast get_final_message path.
+             on_stream_event=(_anthropic_aux_stream_event_hook() if _aux_progress_active() else None),
++            can_fallback_from_stream=kwargs.get("_can_fallback_from_stream"),
+         )
+         _nr = get_transport("anthropic_messages").normalize_response(response, strip_tool_prefix=self._is_oauth)
+         usage = None
+@@ -3301,6 +3302,17 @@ def _transient_retry_count() -> int:
+         return _DEFAULT_TRANSIENT_RETRIES
+ 
+ 
++def _is_compression_model_access_denied(task: Optional[str], exc: Exception) -> bool:
++    if task != "compression" or getattr(exc, "status_code", None) != 403:
++        return False
++    body = getattr(exc, "body", None)
++    if isinstance(body, dict):
++        error = body.get("error", body)
++        if isinstance(error, dict) and error.get("code") == "key_model_access_denied":
++            return True
++    return "key_model_access_denied" in str(exc).lower()
++
++
+ def _is_auth_error(exc: Exception) -> bool:
+     """Auth failures that should trigger provider-specific refresh."""
+     status = getattr(exc, "status_code", None)
+@@ -6896,7 +6908,8 @@ def _stream_request_plan(kwargs: Dict[str, Any]) -> "Tuple[Dict[str, Any], str,
+ 
+ 
+ def _create_with_progress_once(
+-    client: Any, kwargs: Dict[str, Any], task: Optional[str] = None, *, force_stream: bool = False
++    client: Any, kwargs: Dict[str, Any], task: Optional[str] = None, *, force_stream: bool = False,
++    single_attempt: bool = False,
+ ) -> Any:
+     """create() that streams (and re-aggregates, ticking the hook per substantive chunk) when a
+     progress hook is active or the provider is stream-only; plain ``create(**kwargs)`` otherwise
+@@ -6913,6 +6926,10 @@ def _create_with_progress_once(
+     ``force_stream``, where a stream-only provider rejects the plain call by definition, so the original
+     error is surfaced to the normal recovery chains instead.
+     """
++    if isinstance(client, AnthropicAuxiliaryClient) and (single_attempt or task == "compression"):
++        kwargs = dict(kwargs, _can_fallback_from_stream=(
++            lambda exc: not single_attempt and not _is_compression_model_access_denied(task, exc)
++        ))
+     kwargs = bypass_chat_sdk_request_transform(kwargs, client)
+     _notify_aux_dispatch()
+     # Dispatch alone is not forward progress: a 401/retry/fallback dispatch must not
+@@ -6930,7 +6947,8 @@ def _create_with_progress_once(
+     except Exception as exc:
+         # Genuine provider failures aren't streaming's fault — surface unchanged so the
+         # recovery chains see the same error as a plain call.
+-        if (force_stream or _is_transient_transport_error(exc) or _is_auth_error(exc)
++        if (single_attempt or force_stream or _is_compression_model_access_denied(task, exc)
++                or _is_transient_transport_error(exc) or _is_auth_error(exc)
+                 or _is_payment_error(exc) or _is_rate_limit_error(exc)):
+             raise
+         # Possibly a streaming-specific rejection: retry non-streaming once; a genuinely bad
+@@ -7289,6 +7307,8 @@ def _prepare_aux_request(
+             extra_body=effective_extra_body,
+         )
+     _set_relay_auxiliary_route(request_provider, final_model, resolved_api_mode)
++    if not async_mode and task == "compression" and route_info is not None:
++        route_info["source"] = "auxiliary_resolver"
+     _record_route_info(route_info, _fallback_provider_from_label(request_provider), final_model)
+     if async_mode:
+         base_info = str(getattr(client, "base_url", "") or "")
+@@ -7926,6 +7946,77 @@ def _start_recovery_ladder(
+         main_runtime=retry_kwargs["main_runtime"], route_info=route_info)
+ 
+ 
++def _retry_compression_on_active_main(
++    req: _PreparedAuxRequest, main_runtime: Optional[Dict[str, Any]], *, messages: list,
++    temperature: Optional[float], max_tokens: Optional[int], route_info: Optional[Dict[str, str]],
++) -> Any:
++    """myrmidon(G1): use only the active snapshot. None means no distinct HTTP route."""
++    from hermes_cli.route_identity import normalize_route_base_url
++
++    runtime = _normalize_main_runtime(main_runtime or {})
++    provider, model, base_url, api_key, mode = (
++        runtime.get(field) for field in ("provider", "model", "base_url", "api_key", "api_mode")
++    )
++    if not all((provider, model, base_url, api_key)) or mode not in {
++        "chat_completions", "anthropic_messages", "codex_responses",
++    } or not base_url_hostname(base_url) or not req.base_info:
++        return None
++
++    failed_mode = "chat_completions"
++    if isinstance(req.client, AnthropicAuxiliaryClient):
++        failed_mode = "anthropic_messages"
++    elif isinstance(req.client, CodexAuxiliaryClient):
++        failed_mode = "codex_responses"
++
++    def identity(url, wire, slug):
++        endpoint = normalize_route_base_url(url)
++        if wire == "anthropic_messages":
++            # The SDK inserts /v1/messages, regardless of a trailing /v1 on the configured base.
++            clean, query = _extract_url_query_params(endpoint)
++            endpoint = (clean.rstrip('/').removesuffix('/v1'), query)
++        return endpoint, wire, slug
++
++    if identity(req.base_info, failed_mode, req.final_model) == identity(base_url, mode, model):
++        return None
++
++    if route_info is not None:
++        route_info["source"] = "active_main"
++    _record_route_info(route_info, provider, model)
++    _set_relay_auxiliary_route(provider, model, mode)
++    logger.info("Compression auxiliary model access denied; trying active main once: provider=%s model=%s mode=%s",
++                provider, model, mode)
++
++    kwargs = _build_call_kwargs(
++        provider, model, messages, temperature=temperature, max_tokens=max_tokens,
++        timeout=req.effective_timeout, base_url=base_url, task="compression",
++        no_progress_timeout=_get_task_no_progress_timeout("compression") if mode == "codex_responses" else None,
++    )
++    if mode == "anthropic_messages":
++        from agent.anthropic_adapter import build_anthropic_client
++        from agent.anthropic_credentials import anthropic_route_is_oauth
++        sdk = build_anthropic_client(api_key, base_url, timeout=req.effective_timeout)
++        client = AnthropicAuxiliaryClient(sdk, model, api_key, base_url,
++                                         is_oauth=anthropic_route_is_oauth(base_url, api_key))
++    else:
++        endpoint, query = _extract_url_query_params(base_url)
++        sdk = _create_openai_client(api_key=api_key, base_url=endpoint, default_query=query)
++        client = CodexAuxiliaryClient(sdk, model) if mode == "codex_responses" else sdk
++
++    # The SDKs have max_retries=0. Redirects and stream downgrades must not resend the request either.
++    sdk._client.follow_redirects = False
++
++    def dispatch(request):
++        return _create_with_progress_once(
++            client, request, "compression", single_attempt=True,
++            force_stream=_provider_requires_stream(provider, base_url),
++        )
++
++    return _validate_llm_response(
++        _relay_sync_completion(client, kwargs, provider=provider, api_mode=mode, create=dispatch),
++        "compression", provider=provider, base_url=base_url,
++    )
++
++
+ def _call_llm_impl(
+     task: str = None, *, provider: str = None, model: str = None, base_url: str = None,
+     api_key: str = None, main_runtime: Optional[Dict[str, Any]] = None, messages: list,
+@@ -7947,6 +8038,8 @@ def _call_llm_impl(
+         extra_headers=extra_headers, api_mode=api_mode, route_info=route_info,
+     )
+     client, kwargs, request_provider = req.client, req.kwargs, req.request_provider
++    if task == "compression" and route_info is not None:
++        route_info["source"] = "auxiliary_resolver"
+     # Streaming path (MoA aggregator): return the raw SDK stream, skipping validation and
+     # the fallback chain (they assume a complete response); the caller owns reassembly/fallback.
+     if stream:
+@@ -7989,7 +8082,8 @@ def _call_llm_impl(
+         try:
+             return _primary(provider=request_provider, base_url=req.base_info)
+         except Exception as transient_err:
+-            if not _should_retry_same_provider(task, transient_err, ""):
++            if (_is_compression_model_access_denied(task, transient_err)
++                    or not _should_retry_same_provider(task, transient_err, "")):
+                 raise
+             _max_transient_retries = _transient_retry_count()
+             _last_transient = transient_err
+@@ -8007,6 +8101,17 @@ def _call_llm_impl(
+                     _last_transient = retry_transient
+             raise _last_transient
+     except Exception as first_err:
++        if _is_compression_model_access_denied(task, first_err):
++            if _aux_interrupt_cancel_requested():
++                raise AuxiliaryExplicitCancellation()
++            response = _retry_compression_on_active_main(
++                req, main_runtime, messages=messages, temperature=temperature,
++                max_tokens=max_tokens, route_info=route_info,
++            )
++            if response is not None:
++                return response
++            raise
++
+         def _perform(step: _LadderStep) -> Any:
+             kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
+             if kind == "call":
+diff --git a/agent/context_compressor.py b/agent/context_compressor.py
+index 071a806..f5ff03b 100644
+--- a/agent/context_compressor.py
++++ b/agent/context_compressor.py
+@@ -18,6 +18,7 @@ from agent.image_eviction_policy import outbound_image_retire_count
+ from agent.auxiliary_client import (
+     AuxiliaryExplicitCancellation,
+     _coerce_llm_message,
++    _is_compression_model_access_denied,
+     _is_connection_error,
+     _message_field,
+     aux_interrupt_protection,
+@@ -730,6 +731,12 @@ def _classify_summary_failure(e: Exception) -> _SummaryFailureKind:
+ # Summary failures that abort compress() regardless of abort_on_summary_failure, in precedence
+ # order: (flag attribute, telemetry failure_class, user-facing warning with %d preserved messages).
+ _TERMINAL_SUMMARY_FAILURES = (
++    (
++        "_last_summary_main_fallback_failure",
++        "summary_main_fallback_failure",
++        "No usable compression summary after auxiliary model access denial. %d message(s) "
++        "preserved unchanged; the session was NOT rotated.",
++    ),
+     (
+         "_last_summary_auth_failure",
+         "summary_auth_failure",
+@@ -2219,6 +2226,7 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
+         # A handoff may carry role="user" only for alternation, so role alone can't prove a human turn existed.
+         self._previous_summary = self._summary_has_user_turn = self._last_summary_error = None
+         self._last_aux_model_failure_error = self._last_aux_model_failure_model = None
++        self._last_summary_main_fallback_failure = False
+         # The model the aux lane actually resolved for the most recent summary call (an ``auto`` route
+         # may differ from ``summary_model``/``model``). Recorded so a failed auto-resolved model is
+         # named in the user-visible warning and falls back to the main model (#116472).
+@@ -3872,12 +3880,14 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
+         self.summary_model = ""  # empty = use main model
+         self._clear_compression_failure_cooldown()  # no cooldown — retry immediately
+ 
+-    def _call_summary_llm(self, prompt: str, prompt_started_at: float) -> str:
++    def _call_summary_llm(
++        self, prompt: str, prompt_started_at: float, *, route_info: Optional[Dict[str, str]] = None,
++    ) -> str:
+         """Issue the single aux summary call; return validated content text.
+         Raises RuntimeError for empty content or a length-truncated (PARTIAL) summary so the failure
+         routes through main-model fallback + cooldown instead of wiping the compacted turns."""
+         # call_llm writes the route it actually selected; never pre-resolve a second, stale pair.
+-        _aux_route: Dict[str, str] = {}
++        _aux_route = route_info if route_info is not None else {}
+         call_kwargs: Dict[str, Any] = {
+             "task": "compression",
+             "main_runtime": {
+@@ -3934,7 +3944,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
+             raise AuxiliaryExplicitCancellation()
+         # Reasoning-field fallback (DeepSeek/Qwen/Kimi put the summary in reasoning_content); capped.
+         content = extract_content_or_reasoning(response, max_reasoning_chars=8000)
+-        where = f"(provider={self.provider or 'auto'} model={self.summary_model or self.model})"
++        where = (f"(provider={_aux_route.get('provider') or self.provider or 'auto'} "
++                 f"model={_aux_route.get('model') or self.summary_model or self.model})")
+         # Some OpenAI-compatible proxies (e.g. cmkey.cn, one-api channels) return a well-formed HTTP 200
+         # with an empty or whitespace-only ``content`` instead of an error or empty ``choices``. That
+         # payload passes ``_validate_llm_response`` (a ``message`` exists), so it reaches here and would
+@@ -4020,8 +4031,9 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
+         if has_user_turn is None:
+             has_user_turn = self._transcript_has_real_user_turn(turns_to_summarize)
+         prompt = self._build_summary_prompt(content_to_summarize, summary_budget, focus_topic, memory_context, has_user_turn)
++        route_info: Dict[str, str] = {}
+         try:
+-            content = self._call_summary_llm(prompt, prompt_started_at)
++            content = self._call_summary_llm(prompt, prompt_started_at, route_info=route_info)
+             # Strip <think> blocks: they would be stored, injected, and compounded on every iterative update.
+             from agent.agent_runtime_helpers import strip_think_blocks
+             content = strip_think_blocks(None, content).strip() or content
+@@ -4049,6 +4061,18 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
+                 setattr(self, flag, False)
+             return self._with_summary_prefix(summary)
+         except Exception as e:
++            if route_info.get("source") == "active_main" or _is_compression_model_access_denied("compression", e):
++                from agent.conversation_compression import _raise_if_stale_attempt
++
++                _raise_if_stale_attempt(self)
++                failed_on_main = route_info.get("source") == "active_main"
++                provider, model = route_info.get("provider"), route_info.get("model")
++                err_text = f"{'Main' if failed_on_main else 'Auxiliary'} summary ({provider}/{model}): {_short_error_text(e)}"
++                self._last_summary_main_fallback_failure = True
++                self._last_summary_error = err_text
++                self._record_compression_failure_cooldown(60, err_text)
++                logger.warning("Compression summary failed: %s", err_text)
++                return None
+             return self._on_summary_failure(e, turns_to_summarize, focus_topic, memory_context)
+ 
+     def _build_summary_prompt(
+diff --git a/agent/conversation_compression.py b/agent/conversation_compression.py
+index fdf207c..bc7313f 100644
+--- a/agent/conversation_compression.py
++++ b/agent/conversation_compression.py
+@@ -174,7 +174,7 @@ _COMPRESSOR_ATTEMPT_STATE_FIELDS = (
+     "_last_summary_dropped_count",
+     "_last_summary_fallback_used", "_last_compress_aborted", "_last_summary_auth_failure",
+     "_last_summary_network_failure", "_last_summary_empty_content_failure", "_last_summary_truncated_failure",
+-    "_last_summary_overload_failure",
++    "_last_summary_overload_failure", "_last_summary_main_fallback_failure",
+     "_last_aux_model_failure_error", "_last_aux_model_failure_model", "_last_aux_resolved_model",
+     "_summary_model_fallen_back", "summary_model",
+     "_last_compression_telemetry", "_active_compression_telemetry", "_compression_telemetry_seed",
