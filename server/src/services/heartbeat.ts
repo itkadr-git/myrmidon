@@ -32586,6 +32586,9 @@ export function heartbeatService(
               );
             });
           }
+          const monitorOverflow = outcome === "failed" && agent.adapterType === "hermes_gateway" &&
+            parseObject(livenessRun.contextSnapshot).wakeReason === "issue_monitor_due" &&
+            detectInputOverflowRun(livenessRun) !== null;
           if (outcome === "failed") {
             await handleInputOverflowFailure(livenessRun, agent).catch((err) => {
               logger.warn(
@@ -32594,7 +32597,7 @@ export function heartbeatService(
               );
             });
           }
-          if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
+          if (!monitorOverflow && outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
             const policy = parseMaxTurnContinuationPolicy(agent);
             if (policy.enabled && policy.maxAttempts > 0) {
               await scheduleBoundedRetryForRun(livenessRun, agent, {
@@ -32619,7 +32622,7 @@ export function heartbeatService(
               });
             }
           } else if (
-            outcome === "failed" &&
+            !monitorOverflow && outcome === "failed" &&
             readTransientRecoveryContractFromRun(livenessRun)
           ) {
             await scheduleBoundedRetryForRun(livenessRun, agent, {
@@ -32630,7 +32633,7 @@ export function heartbeatService(
                 : {}),
             });
           } else if (
-            outcome === "failed" &&
+            !monitorOverflow && outcome === "failed" &&
             !legacyExecutionNeedsReconciliation(livenessRun)
           ) {
             const scheduled =
@@ -32652,7 +32655,9 @@ export function heartbeatService(
           );
           const conversationSettled = await settleConversationTurn(db, livenessRun);
           await releaseIssueExecutionAndPromote(livenessRun, {
-            suppressImmediateRecovery: conversationSettled ||
+            // An overflowed monitor is terminal. Do not replace the issue's
+            // next monitor with a generic conversation retry on the old route.
+            suppressImmediateRecovery: monitorOverflow || conversationSettled ||
               runGuardStopReason !== null ||
               readNonEmptyString(
                 parseObject(livenessRun.contextSnapshot).goalControlRequestId,
