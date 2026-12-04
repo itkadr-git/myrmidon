@@ -384,8 +384,7 @@ async function readHeadCi(input: {
         const suite = asRecord(asRecord(entry)?.check_suite);
         return typeof suite?.id !== "number" || !excludedSuites.has(suite.id);
       });
-      const outcome = resolveFallbackHeadCi(relevant, headSha);
-      return settledHeadCi(outcome.finalCheckConclusion === "failure" ? { state: "pending" } : outcome);
+      return settledHeadCi(resolveFallbackHeadCi(relevant, headSha));
     }
   }
   return settledHeadCi(resolveFallbackHeadCi(allRunsList, headSha));
