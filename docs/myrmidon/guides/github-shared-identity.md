@@ -103,6 +103,9 @@ Invalid configuration or duplicate matching entries fall back to default attribu
 
 The profile applies only to the server's isolated `commit-tree` launcher in a
 service-owned checkout, not to the agent's Git CLI or runtime credential API.
+The operator route requires an instance-admin session and a server-provisioned
+checkout under `MYRMIDON_SCOPED_GIT_CHECKOUT_ROOT`. The request cannot choose the
+agent, repository, or checkout; these come from the trusted run manifest.
 The launcher verifies the checkout binding and calls the existing broker before
 selecting a profile. Only an authorized shared PAT or App for that repository
 can qualify; overlapping rules still fail closed. The profile neither grants
@@ -112,7 +115,8 @@ The resulting commit itself records the attribution. The operation returns its
 object ID and does not update refs, fetch, or push.
 
 Verify with the synthetic integration cases in
-`server/src/__tests__/github-shared-identity.myrmidon.test.ts`: inspect the four
+`server/src/__tests__/github-shared-identity.myrmidon.test.ts`: invoke the operator
+route with a synthetic manifest and inspect the four
 attribution fields of a commit object for each allowed PAT/App case. A different
 authorized repository or an unset profile must retain default attribution;
 denied or overlapping scopes must not create commits. The runtime response test

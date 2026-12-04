@@ -23,7 +23,7 @@
 //   - the rules round-trip through GET/PUT and apply without a restart.
 
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -53,6 +53,7 @@ import {
 } from "@myrmidon/db";
 import { errorHandler } from "../middleware/index.js";
 import { runtimeConnectionIntentRoutes } from "../routes/connection-intents.js";
+import { scopedGitCommitRoutes } from "../routes/scoped-git-commits.js";
 import { createRuntimeToolsToken } from "../runtime-tools-token.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -61,7 +62,6 @@ import {
 import { initializeRunIdentity } from "../services/run-identity.js";
 import { resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
 import { resolveManagedGitHubIdentitySelection } from "../services/git-credentials.js";
-import { createScopedGitLauncher } from "../services/scoped-git-launcher.js";
 import { myrmidonGitHubSharedIdentityRoutes } from "../myrmidon/github-shared-identity/index.js";
 import { writeGitHubSharedIdentitySettings } from "../myrmidon/github-shared-identity/store.js";
 import { resetGitHubAppTokenCacheForTests } from "../myrmidon/github-shared-identity/app-token.js";
@@ -546,7 +546,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(JSON.stringify(await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, input.runId)))).not.toContain(patToken);
   });
 
-  it.each(["pat", "app"] as const)("applies scoped attribution only through the trusted Git launcher with %s authorization", async (source) => {
+  it.each(["pat", "app"] as const)("applies scoped attribution through the operator route with %s authorization", async (source) => {
     const input = await seed();
     const repository = "owner-a/repo-a";
     const otherRepository = "owner-a/repo-b";
@@ -559,12 +559,21 @@ const support = await getEmbeddedPostgresTestSupport();
     await writeGitHubSharedIdentitySettings(db, companyId, rules(app, { pats: source === "pat" ? [pat] : [] }));
 
     const query = { ...input, repository };
-    const root = await mkdtemp(join(tmpdir(), "myrmidon-profile-"));
-    const launch = createScopedGitLauncher({ db, privateRoot: root });
+    const root = await mkdtemp(join(await realpath(tmpdir()), "myrmidon-profile-"));
+    const runRoot = join(root, input.runId);
+    const route = express();
+    route.use(express.json());
+    route.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", isInstanceAdmin: true,
+        companyIds: [companyId], userId: "synthetic-operator" };
+      next();
+    });
+    route.use("/api", scopedGitCommitRoutes(db, root));
+    route.use(errorHandler);
     const exec = promisify(execFile);
     const defaultAttribution = ["Agent A", "agent-a@agents.myrmidon.invalid", "Agent A", "agent-a@agents.myrmidon.invalid"];
     async function checkout(name: string, repo: string) {
-      const cwd = join(root, name);
+      const cwd = join(runRoot, name);
       await mkdir(cwd, { mode: 0o700 });
       const git = async (...args: string[]) => (await exec("/usr/bin/git", args, {
         cwd, env: { PATH: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
@@ -572,17 +581,26 @@ const support = await getEmbeddedPostgresTestSupport();
       await git("init", "--quiet", "--template=", "--shared=0600");
       await git("config", "remote.origin.url", `https://github.com/${repo}.git`);
       const tree = await git("write-tree");
-      const commit = () => launch({ ...query, repository: repo, checkout: name }, { operation: "commit-tree", tree, message: "synthetic commit" });
+      const commit = async () => {
+        await writeFile(join(runRoot, "binding.json"), JSON.stringify({
+          companyId, agentId, runId: input.runId, repository: repo, checkout: name,
+        }), { mode: 0o600 });
+        return request(route).post(`/api/companies/${companyId}/runs/${input.runId}/scoped-git-commits`)
+          .send({ operation: "commit-tree", tree, message: "synthetic commit" });
+      };
       return {
         commit,
         attribution: async () => {
-          const result = await commit();
-          expect(result).toEqual({ commitSha: expect.stringMatching(/^[0-9a-f]{40,64}$/) });
-          return (await git("show", "-s", "--format=%an%n%ae%n%cn%n%ce", result.commitSha)).split("\n");
+          const response = await commit();
+          expect(response.status, response.text).toBe(201);
+          expect(response.body).toEqual({ commitSha: expect.stringMatching(/^[0-9a-f]{40,64}$/) });
+          expect(response.headers["cache-control"]).toBe("no-store");
+          return (await git("show", "-s", "--format=%an%n%ae%n%cn%n%ce", response.body.commitSha)).split("\n");
         },
       };
     }
     try {
+      await mkdir(runRoot, { mode: 0o700 });
       vi.stubEnv("MYRMIDON_GIT_COMMIT_PROFILES", undefined);
       const allowed = await checkout("allowed", repository);
       const other = await checkout("other", otherRepository);
@@ -594,7 +612,7 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(result).toMatchObject({ status: "available", source, env: { GIT_AUTHOR_NAME: "Agent A" } });
       expect(JSON.stringify(result)).not.toContain(profile.email);
       expect(await other.attribution()).toEqual(defaultAttribution);
-      await expect(denied.commit()).rejects.toThrow("Git repository access denied");
+      expect((await denied.commit()).status).toBe(403);
       const stored = JSON.stringify(await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, input.runId)));
       expect(stored).not.toContain(profile.email);
 
@@ -607,7 +625,13 @@ const support = await getEmbeddedPostgresTestSupport();
 
       vi.stubEnv("MYRMIDON_GIT_COMMIT_PROFILES", JSON.stringify([profile]));
       await writeGitHubSharedIdentitySettings(db, companyId, rules([entry(secretId)], { pats: [pat] }));
-      await expect(allowed.commit()).rejects.toThrow("Git repository access denied");
+      expect((await allowed.commit()).status).toBe(403);
+      const events = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId));
+      expect(events.some((event) => event.action === "scoped_git.commit_created")).toBe(true);
+      const audit = JSON.stringify(events);
+      for (const value of [profile.name, profile.email, "synthetic-pat", "tok-a-repo-a"]) {
+        expect(audit).not.toContain(value);
+      }
     } finally {
       vi.stubEnv("MYRMIDON_GIT_COMMIT_PROFILES", undefined);
       await rm(root, { recursive: true, force: true });
