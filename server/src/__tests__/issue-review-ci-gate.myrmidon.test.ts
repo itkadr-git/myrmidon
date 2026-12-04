@@ -280,6 +280,65 @@ describeEmbeddedPostgres("real PATCH review CI gate with isolated transport", ()
     expect(comments.some((comment) => comment.authorAgentId === reviewer && comment.body.includes("server/src/example.ts:42 remains broken"))).toBe(true);
     expect(JSON.stringify([diagnostic.mock.calls, warning.mock.calls, error.mock.calls, success.body])).not.toContain(canary);
   });
+  it.each(["approve", "changes"] as const)("admits %s for a private repo without CI result only after its current head is green and synced", async (verdict) => {
+    const { companyId } = await seedCompanyWithBoardAccess(ctx.db, "Private repository CI");
+    const author = randomUUID(), reviewer = randomUUID(), issueId = randomUUID(), runId = randomUUID(), stageId = randomUUID();
+    const oldHead = "a".repeat(40), newHead = "b".repeat(40);
+    const base = { companyId, status: "idle", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} };
+    const repo = "acme/private-ci";
+    const url = `https://github.com/${repo}/pull/7`;
+    await ctx.db.insert(agents).values([
+      { ...base, id: author, name: "Author", role: "engineer" },
+      { ...base, id: reviewer, name: "Reviewer", role: "reviewer" },
+    ]);
+    await ctx.db.insert(issues).values({
+      id: issueId, companyId, title: "Private repository CI", status: "in_review", priority: "medium",
+      createdByAgentId: author, assigneeAgentId: author,
+      executionPolicy: { mode: "normal", stages: [{ id: stageId, type: "review", approvalsNeeded: 1, participants: [{ id: randomUUID(), type: "agent", agentId: reviewer, userId: null }] }] },
+      executionState: { status: "pending", currentStageId: stageId, currentStageIndex: 0, currentStageType: "review", currentParticipant: { type: "agent", agentId: reviewer, userId: null }, returnAssignee: { type: "agent", agentId: author, userId: null }, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null },
+    });
+    await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: reviewer, status: "succeeded", contextSnapshot: { issueId } });
+    await ctx.db.insert(issueWorkProducts).values({ companyId, issueId, type: "pull_request", provider: "github", title: "Private PR", url, status: "open", isPrimary: true, metadata: { repo, number: 7, headSha: oldHead } });
+    let checkHead: string | null = oldHead;
+    let conclusion: "failure" | "success" | null = "success";
+    let visible = false;
+    transport.mockImplementation(async (raw, init) => {
+      if (!visible || !JSON.stringify(init?.headers).includes(canary)) return new Response(null, { status: 404 });
+      const requestUrl = new URL(raw);
+      const path = `/repos/${repo}`;
+      if (requestUrl.pathname === `${path}/pulls/7`) return Response.json({ state: "open", head: { sha: newHead } });
+      if (requestUrl.pathname === `${path}/contents/.github/workflows`) return Response.json([{ name: "test.yml" }]);
+      if (requestUrl.pathname === `${path}/commits/${newHead}/check-runs`) {
+        if (requestUrl.searchParams.has("check_name")) return Response.json({ total_count: 0, check_runs: [] });
+        return Response.json({ total_count: 1, check_runs: [{ name: "test", head_sha: checkHead, status: conclusion ? "completed" : "in_progress", conclusion }] });
+      }
+      return new Response(null, { status: 404 });
+    });
+    const app = routeApp(ctx.db, { type: "agent", agentId: reviewer, companyId, source: "agent_key", runId } as never, issueRoutes);
+    const submit = (head: string) => request(app).patch(`/api/issues/${issueId}`).send(verdict === "approve"
+      ? { status: "done", comment: `APPROVE PR #7 ${head}` }
+      : { status: "in_progress", comment: `REQUEST CHANGES PR #7 ${head}: server/src/example.ts:42 is broken` });
+
+    expect((await submit(oldHead)).status).toBe(422);
+    visible = true;
+    expect((await submit(oldHead)).status).toBe(422);
+    expect(transport.mock.calls.some(([raw]) => raw.includes("/check-runs"))).toBe(false);
+    // Let PR sync catch up, but do not assume the CI payload caught up too.
+    await ctx.db.update(issueWorkProducts).set({ metadata: { repo, number: 7, headSha: newHead } }).where(sql`${issueWorkProducts.issueId} = ${issueId}`);
+    for (const [head, result] of [[oldHead, "success"], [null, "success"], [newHead, null], [newHead, "failure"]] as const) {
+      checkHead = head;
+      conclusion = result;
+      expect((await submit(newHead)).status).toBe(422);
+    }
+    const decisions = () => ctx.db.select().from(issueExecutionDecisions).where(sql`${issueExecutionDecisions.issueId} = ${issueId}`);
+    expect(await decisions()).toHaveLength(0);
+    checkHead = newHead;
+    conclusion = "success";
+    const accepted = await submit(newHead);
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+    expect(await decisions()).toHaveLength(1);
+  });
+
   it.each(["triggered", "rearmed", "claimed"] as const)("defers a budget-exhausted review monitor in %s state", async (monitorState) => {
     const { companyId } = await seedCompanyWithBoardAccess(ctx.db, "Review budget retry");
     const author = randomUUID(), reviewer = randomUUID(), issueId = randomUUID(), runId = randomUUID(), stageId = randomUUID();
