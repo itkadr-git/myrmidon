@@ -13,7 +13,9 @@ const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const repositoryName = /^[a-z0-9-]+\/[a-z0-9_.-]+$/;
 const originUrl = /^(?:https:\/\/(?:www\.)?github\.com\/|ssh:\/\/git@(?:www\.)?github\.com\/|git@(?:www\.)?github\.com:)[a-z0-9-]+\/[a-z0-9_.-]+\/?$/i;
 
-type GitIdentity = Readonly<Record<(typeof identityKeys)[number], string>>;
+type IdentityKey = (typeof identityKeys)[number];
+type GitIdentity = Readonly<Record<IdentityKey, string>>;
+type ProfileAuthorization = Readonly<Pick<GitHubCredentialSummary, "status" | "source" | "repository">>;
 type Scope = Readonly<{ companyId: string; agentId: string; runId: string; repository: string }>;
 type TrustedCheckoutBinding = Scope & Readonly<{ checkout: string }>;
 
@@ -21,7 +23,7 @@ type LauncherOptions = {
   db: Db;
   privateRoot: string;
   // OPE-15730 supplies the existing resolver here. This port is not a runtime API.
-  resolveProfile?: (scope: Scope, authorization: Readonly<GitHubCredentialSummary>) => Promise<GitIdentity | undefined>;
+  resolveProfile?: (scope: Scope, authorization: ProfileAuthorization) => Promise<GitIdentity | undefined>;
 };
 
 // Do not inherit the server or agent environment, even on the preflight call.
@@ -113,14 +115,14 @@ export function createScopedGitLauncher({ db, privateRoot, resolveProfile }: Lau
     }
     // Only the four identity keys can reach Git. Credentials and broker-provided
     // Git config (including helper commands) are not needed for this operation.
-    const { env, ...summary } = authorization;
+    const { status, source, repository: authorizedRepository, env } = authorization;
     let profile: GitIdentity | undefined;
     try {
-      profile = await resolveProfile?.(scope, summary);
+      profile = await resolveProfile?.(scope, { status, source, repository: authorizedRepository });
     } catch {
       throw unprocessable("Scoped Git profile resolution failed");
     }
-    const identity: Partial<GitIdentity> = {};
+    const identity: Partial<Record<IdentityKey, string>> = {};
     for (const key of identityKeys) {
       const value = profile === undefined ? env[key] : profile[key];
       if (value !== undefined) identity[key] = value;

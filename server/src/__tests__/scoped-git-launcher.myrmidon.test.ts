@@ -25,6 +25,7 @@ const identity = {
 function credentials(source: "pat" | "app") {
   return {
     status: "available" as const, source, repository, identityContextId: null, revision: null,
+    connectionId: null, grantId: null, authenticationMode: "managed",
     env: { GH_TOKEN: "synthetic-token", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.name", GIT_CONFIG_VALUE_0: "Ignored" },
   };
 }
@@ -90,7 +91,7 @@ describe("server-side scoped Git launcher", () => {
 
     expect(resolveCredentials).toHaveBeenCalledExactlyOnceWith(db, scope);
     expect(resolveProfile).toHaveBeenCalledExactlyOnceWith(scope, {
-      status: "available", source, repository, identityContextId: null, revision: null,
+      status: "available", source, repository,
     });
     expect(result).toEqual({ commitSha: expect.stringMatching(/^[0-9a-f]{40,64}$/) });
     expect(attribution(result.commitSha)).toEqual(Object.values(identity));
