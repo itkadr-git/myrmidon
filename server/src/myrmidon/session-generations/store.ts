@@ -17,7 +17,7 @@
 // the threshold yields the same next generation — so a cache that is a little
 // stale can only make the same decision twice, never a wrong one.
 
-import { and, desc, eq, like, or } from "drizzle-orm";
+import { and, desc, eq, like, or, sql } from "drizzle-orm";
 
 import { heartbeatRuns, type Db } from "@myrmidon/db";
 
