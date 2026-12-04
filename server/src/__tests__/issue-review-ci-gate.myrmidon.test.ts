@@ -259,7 +259,7 @@ describeEmbeddedPostgres("real PATCH review CI gate with isolated transport", ()
       if (url === pullUrl) return Response.json({ state: "open", head: { sha: headSha } });
       if (url === workflowUrl) return Response.json([{ name: "ci.yml" }]);
       if (url === latestChecksUrl) return Response.json({ total_count: 2, check_runs: [
-        { name: "build", status: "completed", conclusion: "success" },
+        { name: "build", head_sha: headSha, status: "completed", conclusion: "success" },
         { name: "sync review label", status: "queued", conclusion: null, check_suite: { id: 42 } },
       ] });
       if (url === workflowRunsUrl) return Response.json({ total_count: 1, workflow_runs: [{ check_suite_id: 42, head_sha: headSha, event: "pull_request", path: ".github/workflows/review-label-sync.yml" }] });
@@ -316,12 +316,14 @@ describeEmbeddedPostgres("real PATCH review CI gate with isolated transport", ()
     });
     const app = routeApp(ctx.db, { type: "agent", agentId: reviewer, companyId, source: "agent_key", runId } as never, issueRoutes);
     const submit = (head: string) => request(app).patch(`/api/issues/${issueId}`).send(verdict === "approve"
-      ? { status: "done", comment: `APPROVE PR #7 ${head}` }
-      : { status: "in_progress", comment: `REQUEST CHANGES PR #7 ${head}: server/src/example.ts:42 is broken` });
+      ? { status: "done", comment: `APPROVE PR #7 head ${head}` }
+      : { status: "in_progress", comment: `REQUEST CHANGES PR #7 head ${head}: server/src/example.ts:42 is broken` });
 
     expect((await submit(oldHead)).status).toBe(422);
     visible = true;
-    expect((await submit(oldHead)).status).toBe(422);
+    const unsynced = await submit(oldHead);
+    expect(unsynced.status).toBe(422);
+    expect(unsynced.body.error).toContain("Wait for work product sync");
     expect(transport.mock.calls.some(([raw]) => raw.includes("/check-runs"))).toBe(false);
     // Let PR sync catch up, but do not assume the CI payload caught up too.
     await ctx.db.update(issueWorkProducts).set({ metadata: { repo, number: 7, headSha: newHead } }).where(sql`${issueWorkProducts.issueId} = ${issueId}`);
@@ -334,6 +336,9 @@ describeEmbeddedPostgres("real PATCH review CI gate with isolated transport", ()
     expect(await decisions()).toHaveLength(0);
     checkHead = newHead;
     conclusion = "success";
+    const stale = await submit(oldHead);
+    expect(stale.status).toBe(422);
+    expect(stale.body.error).toContain("superseded pull request head");
     const accepted = await submit(newHead);
     expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
     expect(await decisions()).toHaveLength(1);

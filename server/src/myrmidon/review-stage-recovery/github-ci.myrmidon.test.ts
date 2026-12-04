@@ -143,7 +143,7 @@ describe("resolvePullRequestHeadCi", () => {
 
   it("excludes a queued post-verdict workflow only with exact-head workflow provenance", async () => {
     const label = { name: "sync review label", status: "queued", conclusion: null, check_suite: { id: 42 } };
-    const build = { name: "build", status: "completed", conclusion: "success" };
+    const build = { name: "build", head_sha: "abc123", status: "completed", conclusion: "success" };
     const workflowRuns = "/repos/acme/app/actions/runs?head_sha=abc123&per_page=100";
     const resolve = (runs: unknown[], workflow: unknown) => resolvePullRequestHeadCi({
       reference, token: "token", fetch: fakeFetch({
@@ -1105,7 +1105,7 @@ describe("createReviewPullRequestCiResolver", () => {
             { name: "build (aarch64_cortex-a53)", status: "completed", conclusion: "success" },
             { name: "lint-and-test", status: "completed", conclusion: "success" },
             { name: "build (x86_64)", status: "completed", conclusion: "success" },
-          ],
+          ].map((check) => ({ ...check, head_sha: "abc123" })),
         },
       }),
     });
@@ -1113,6 +1113,7 @@ describe("createReviewPullRequestCiResolver", () => {
       state: "complete",
       pullRequestUrl: "https://github.com/acme/app/pull/7",
       headSha: "abc123",
+      finalCheckConclusion: "success",
     });
   });
 
