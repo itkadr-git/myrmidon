@@ -29,6 +29,11 @@ it("selects the gh api repository from the positional endpoint, not the input fi
   expect(resolve("--input", input, otherEndpoint)).toBe("example/gadgets");
   expect(resolve("--input=" + input, "-XPOST", "--", endpoint)).toBe("example/widgets");
   expect(resolve(endpoint, "--input", input)).toBe("example/widgets");
+
+  const dashPrefixedInput = "-Rfixtures/body.json";
+  expect(resolve("--input", dashPrefixedInput, endpoint)).toBe("example/widgets");
+  expect(resolve(endpoint, "--input", dashPrefixedInput)).toBe("example/widgets");
+  expect(resolve(endpoint, "--input", dashPrefixedInput, "-R", "example/override")).toBe("example/override");
 });
 
 const exec = promisify(execFile);
