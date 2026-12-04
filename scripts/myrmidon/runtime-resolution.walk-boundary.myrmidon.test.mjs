@@ -31,10 +31,10 @@ test("walkJsFiles respects filesystem and vendor boundaries", () => {
     const expected = [
       "a.js", "nested/b.mjs", "vendor/paperclip-runner-extra/keep.js",
       "vendor/paperclip-runner/runner.js", "vendor/paperclip-runner/sub/worker.mjs", "z.cjs",
-    ].map((name) => path.join(dist, name)).sort();
+    ].map((name) => path.join(dist, name));
     const withoutRunner = [
       "a.js", "nested/b.mjs", "vendor/paperclip-runner-extra/keep.js", "z.cjs",
-    ].map((name) => path.join(dist, name)).sort();
+    ].map((name) => path.join(dist, name));
 
     assert.deepEqual(walkJsFiles(dist), expected);
     assert.deepEqual(walkJsFiles(dist), expected);
