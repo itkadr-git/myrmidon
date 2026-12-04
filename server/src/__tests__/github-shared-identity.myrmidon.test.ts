@@ -22,6 +22,12 @@
 //     are ignored by the resolver;
 //   - the rules round-trip through GET/PUT and apply without a restart.
 
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { githubBrokerEnvironment, githubLauncherProgramFiles } from "@myrmidon/adapter-utils/github-launcher";
 import express from "express";
 import request from "supertest";
 import { createPublicKey, createVerify, generateKeyPairSync, randomUUID } from "node:crypto";
@@ -725,6 +731,114 @@ const support = await getEmbeddedPostgresTestSupport();
       return app;
     }
     const operator = { type: "board", source: "local_implicit", userId: "local-board", isInstanceAdmin: true };
+
+    it("applies an admin-only repo and agent override through the managed launcher", async () => {
+      const input = await seed();
+      const other = { agentId: randomUUID(), runId: randomUUID(), companyId: input.companyId };
+      await db.insert(agents).values({ id: other.agentId, companyId: input.companyId, name: "Agent B", role: "engineer", adapterType: "codex_local" });
+      await db.insert(heartbeatRuns).values({ id: other.runId, companyId: input.companyId, agentId: other.agentId, status: "running", contextSnapshot: { issueId: input.issueId } });
+      await initializeRunIdentity(db, { companyId: input.companyId, runId: other.runId, responsibleUserId: "user-a", cause: "instruction" });
+      const secretId = randomUUID();
+      const mockPat = "synthetic-test-pat";
+      await db.insert(companySecrets).values({ id: secretId, companyId: input.companyId, key: secretId, name: "Scratch PAT", scope: "company" });
+      vaultState.values.set(secretId, mockPat);
+      const identity = { name: "ItKadr", email: "itkadr-git@users.noreply.github.com" };
+      const repository = "itkadr-git/radioplan";
+      const pat = { id: randomUUID(), name: "Scratch", tokenSecretId: secretId, agentIds: [input.agentId, other.agentId], allowedRepos: [repository, "itkadr-git/other"] };
+      const withOverride = { ...pat, commitIdentityOverrides: [{ agentId: input.agentId, repository, ...identity }] };
+      const path = `/api/myrmidon/companies/${input.companyId}/github-shared-identity`;
+      const board = server(operator);
+      const baseline = { enabled: true, apps: [], pats: [pat] };
+      expect((await request(board).put(path).send(baseline)).status).toBe(200);
+      const original = (await request(board).get(path)).body;
+      const member = { type: "board", source: "session", userId: "user-a", isInstanceAdmin: false, companyIds: [input.companyId] };
+      const change = { ...baseline, pats: [withOverride] };
+      expect((await request(server(member)).put(path).send(change)).status).toBe(403);
+      expect((await request(board).put(path).send({ ...baseline, pats: [{ ...withOverride, allowedRepos: ["itkadr-git/other"] }] })).status).toBe(400);
+      expect((await request(board).get(path)).body).toEqual(original);
+
+      const broker = express();
+      broker.use(express.json());
+      broker.use(runtimeConnectionIntentRoutes(db));
+      broker.use(errorHandler);
+      const listener = broker.listen(0, "127.0.0.1");
+      const root = await mkdtemp(join(tmpdir(), "broker-identity-"));
+      try {
+        if (!listener.listening) await new Promise<void>((resolve, reject) => {
+          listener.once("listening", resolve);
+          listener.once("error", reject);
+        });
+        const address = listener.address();
+        if (!address || typeof address === "string") throw new Error("Expected a TCP broker listener");
+        const token = createRuntimeToolsToken({ ...input, responsibleUserId: "user-a", scope: "github_credentials" })!.token;
+        await Promise.all(Object.entries(githubLauncherProgramFiles()).map(([name, body]) =>
+          writeFile(join(root, name), body, { mode: 0o700 }),
+        ));
+        const env = githubBrokerEnvironment({ PATH: process.env.PATH, HOME: root, GH_CONFIG_DIR: root }, { url: `http://127.0.0.1:${address.port}`, token });
+        const run = promisify(execFile);
+        const git = (...args: string[]) => run(join(root, "git"), args, { cwd: root, env, timeout: 15_000 });
+        const format = "%H | %an <%ae> | %cn <%ce>";
+        const log = async () => (await git("log", "-1", `--format=${format}`)).stdout.trim();
+        await git("init", "-q");
+        await git("remote", "add", "origin", `https://github.com/${repository}.git`);
+        await writeFile(join(root, "sample.txt"), "scratch only\n");
+        await git("add", "sample.txt");
+        await git("commit", "-m", "baseline");
+        const before = await log();
+        expect(before).toContain("Agent A <agent-a@agents.myrmidon.invalid>");
+
+        const saved = await request(board).put(path).send(change);
+        expect(saved.status).toBe(200);
+        expect(saved.body.settings.pats[0]).toEqual(withOverride);
+        expect(saved.text).not.toContain(mockPat);
+        await git("commit", "--amend", "-m", "preserve historical author");
+        const plain = await log();
+        expect(plain).toMatch(/^[a-f0-9]{40} \| Agent A <agent-a@agents\.myrmidon\.invalid> \| ItKadr <itkadr-git@users\.noreply\.github\.com>$/);
+        await git("commit", "--amend", "--reset-author", "-m", "reset author explicitly");
+        const reset = await log();
+        await git("commit", "--allow-empty", "-m", "new commit");
+        const commit = await log();
+        const expected = ` | ${identity.name} <${identity.email}> | ${identity.name} <${identity.email}>`;
+        for (const result of [reset, commit]) {
+          expect(result.slice(0, 40)).toMatch(/^[a-f0-9]{40}$/);
+          expect(result.slice(40)).toBe(expected);
+        }
+        expect(new Set([before, plain, reset, commit].map((line) => line.slice(0, 40))).size).toBe(4);
+        console.info(`scratch git log (${format})\nbaseline: ${before}\namend: ${plain}\namend --reset-author: ${reset}\ncommit: ${commit}`);
+        const observed = await request(board).get(`${path}/runs/${input.runId}/commit-identity`);
+        expect(observed.body).toEqual({ agentId: input.agentId, repository, status: "available", commitIdentity: identity });
+        expect(observed.text).not.toContain(mockPat);
+
+        // The same permitted PAT is selected from task context, but its
+        // repository-specific attribution is not applied without a target.
+        const projectId = randomUUID();
+        await db.insert(projects).values({ id: projectId, companyId: input.companyId, name: "Task project" });
+        await db.insert(projectWorkspaces).values({
+          companyId: input.companyId,
+          projectId,
+          name: "main",
+          sourceType: "git_repo",
+          repoUrl: `https://github.com/${repository}.git`,
+          isPrimary: true,
+        });
+        await db.update(issues).set({ projectId }).where(eq(issues.id, input.issueId));
+        expect(await resolveGitHubOperationCredentials(db, input)).toMatchObject({
+          status: "available",
+          source: "pat",
+          repository,
+          env: { GIT_AUTHOR_NAME: "Agent A", GIT_COMMITTER_NAME: "Agent A" },
+        });
+        expect(await resolveGitHubOperationCredentials(db, { ...other, repository })).toMatchObject({ source: "pat", env: { GIT_AUTHOR_NAME: "Agent B" } });
+        expect(await resolveGitHubOperationCredentials(db, { ...input, repository: "itkadr-git/other" })).toMatchObject({ source: "pat", env: { GIT_AUTHOR_NAME: "Agent A" } });
+        expect(await resolveGitHubOperationCredentials(db, { ...input, repository: "itkadr-git/not-allowed" })).toMatchObject({ status: "absent", env: {} });
+        expect((await request(board).put(path).send(baseline)).status).toBe(200);
+        expect(await resolveGitHubOperationCredentials(db, { ...input, repository })).toMatchObject({ source: "pat", env: { GIT_AUTHOR_NAME: "Agent A" } });
+      } finally {
+        listener.closeAllConnections();
+        await new Promise<void>((resolve) => listener.close(() => resolve()));
+        await rm(root, { recursive: true, force: true });
+      }
+    }, 60_000);
 
     it("round-trips the rules through PUT and GET without secret values", async () => {
       const input = await seed();
