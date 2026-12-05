@@ -18,6 +18,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "../../__tests__/helpers/embedded-postgres.js";
 import { logger } from "../../middleware/logger.js";
+import { resolvePullRequestHeadCi } from "../../myrmidon/review-stage-recovery/github-ci.js";
 import {
   REVIEW_CI_WAIT_MAX_ATTEMPTS,
   REVIEW_CI_WAIT_MONITOR_SERVICE_NAME,
@@ -135,14 +136,14 @@ describeEmbeddedPostgres("escalateStrandedAssignedIssue: stalled execution revie
     return { companyId, engineerAgentId, reviewerAgentId, issueId, runId, stageId };
   }
 
-  function createService(ci: ReviewPullRequestCiFacts) {
+  function createService(ci: ReviewPullRequestCiFacts | (() => Promise<ReviewPullRequestCiFacts>)) {
     const wakes: Array<{ agentId: string; opts: Record<string, unknown> | undefined }> = [];
     const service = recoveryService(db, {
       enqueueWakeup: async (agentId, opts) => {
         wakes.push({ agentId, opts: opts as Record<string, unknown> | undefined });
         return { id: randomUUID(), status: "queued" } as unknown as typeof heartbeatRuns.$inferSelect;
       },
-      resolveReviewPullRequestCi: async () => ci,
+      resolveReviewPullRequestCi: async () => typeof ci === "function" ? ci() : ci,
     });
     return { service, wakes };
   }
@@ -354,6 +355,76 @@ describeEmbeddedPostgres("escalateStrandedAssignedIssue: stalled execution revie
     });
     const rows = await deferrals(seeded.issueId);
     expect(rows.map((row) => (row.details as Record<string, unknown>).kind)).toEqual(["decision_retry"]);
+  });
+
+  it("finishes recovery on the same failed head despite queued label sync, without rearming on the next sweep", async () => {
+    const seeded = await seed();
+    const headSha = "f".repeat(40);
+    const fetch = async (raw: string) => {
+      const { pathname, searchParams } = new URL(raw);
+      if (pathname === "/repos/acme/app/pulls/7") {
+        return Response.json({ state: "open", head: { sha: headSha } });
+      }
+      if (pathname === "/repos/acme/app/contents/.github/workflows") {
+        return Response.json([{ name: "build.yml" }]);
+      }
+      if (pathname === `/repos/acme/app/commits/${headSha}/check-runs`) {
+        const checkRuns = searchParams.has("check_name") ? [] : [
+          { name: "build", head_sha: headSha, status: "completed", conclusion: "failure" },
+          { name: "sync review label", head_sha: headSha, status: "queued", conclusion: null, check_suite: { id: 42 } },
+        ];
+        return Response.json({ total_count: checkRuns.length, check_runs: checkRuns });
+      }
+      if (pathname === "/repos/acme/app/actions/runs" && searchParams.get("head_sha") === headSha) {
+        return Response.json({ total_count: 1, workflow_runs: [
+          { head_sha: headSha, check_suite_id: 42, event: "pull_request", path: ".github/workflows/review-label-sync.yml" },
+        ] });
+      }
+      throw new Error(`Unexpected GitHub request: ${raw}`);
+    };
+    const resolveCi = vi.fn(async () => ({
+      pullRequestUrl: PR_URL,
+      ...await resolvePullRequestHeadCi({
+        reference: { host: "github.com", owner: "acme", repo: "app", number: 7 },
+        token: null,
+        fetch,
+        fresh: true,
+        expectedHeadSha: headSha,
+      }),
+    }));
+    const { service, wakes } = createService(resolveCi);
+
+    await escalate(service, seeded);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]?.opts).toMatchObject({ contextSnapshot: { reviewDecisionRetryAttempt: 2 } });
+    expect(await readIssue(seeded.issueId)).toMatchObject({ status: "in_review", monitorNextCheckAt: null });
+
+    // The last permitted reviewer run settles without a verdict. Reconcile
+    // again with exactly the same GitHub responses and the stored retry budget.
+    const retryRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: retryRunId,
+      companyId: seeded.companyId,
+      agentId: seeded.reviewerAgentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "succeeded",
+      retryOfRunId: seeded.runId,
+      contextSnapshot: wakes[0]!.opts!.contextSnapshot as Record<string, unknown>,
+      finishedAt: new Date(),
+    });
+    await escalate(service, { ...seeded, runId: retryRunId });
+    expect(resolveCi).toHaveBeenCalledTimes(2);
+    expect(await readIssue(seeded.issueId)).toMatchObject({ status: "blocked", monitorNextCheckAt: null });
+
+    await service.reconcileStrandedAssignedIssues({ issueIds: [seeded.issueId] });
+    expect(await readIssue(seeded.issueId)).toMatchObject({
+      status: "blocked", assigneeAgentId: seeded.engineerAgentId, monitorNextCheckAt: null,
+    });
+    expect(wakes).toHaveLength(1);
+    expect((await deferrals(seeded.issueId)).map((row) => row.details)).toEqual([
+      expect.objectContaining({ kind: "decision_retry", ciState: "complete", headSha }),
+    ]);
   });
 
   it("escalates after the decision retries and keeps the review stage", async () => {

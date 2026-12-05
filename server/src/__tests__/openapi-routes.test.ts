@@ -75,6 +75,7 @@ const apiPrefixes: Record<string, string> = {
   "resource-memberships.ts": "/api",
   "remote-agent-profiles.ts": "/api",
   "routines.ts": "/api",
+  "scoped-git-commits.ts": "/api",
   "secrets.ts": "/api",
   "sidebar-badges.ts": "/api",
   "status-strip.ts": "/api",
@@ -118,6 +119,9 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   // API document, so retain exact exclusions for both sides of the comparison.
   "POST /api/chat-webhooks/agentmail/{publicId}",
   "POST /api/chat-webhooks/{publicId}/{provider}",
+  // This operator-only operation requires a separately provisioned server checkout.
+  // Its contract is documented in docs/myrmidon/changes/ope-15845.md.
+  "POST /api/companies/{companyId}/runs/{runId}/scoped-git-commits",
 ]);
 
 // The set of contract-first routes whose OpenAPI document leads the mounted
@@ -330,11 +334,22 @@ describe("openapi routes", () => {
     const { spec } = loadSpecRoutes();
     const repair = spec.paths["/api/issues/{id}/execution-participants"].patch;
     const schema = repair.requestBody.content["application/json"].schema;
-    expect(schema.oneOf).toHaveLength(3);
+    expect(repair["x-paperclip-authorization"]).toEqual({ actor: "board" });
     expect(schema.oneOf.map((branch: { required: string[] }) => branch.required)).toEqual([
       ["returnAssignee"], ["currentParticipant"], ["returnAssignee", "currentParticipant"],
+      ["returnAssignee", "expectedStageId", "expectedReturnAssigneeAgentId"],
     ]);
-    for (const branch of schema.oneOf) {
+    const guarded = schema.oneOf[3];
+    expect(guarded).toMatchObject({
+      additionalProperties: false,
+      properties: {
+        returnAssignee: { additionalProperties: false, required: ["type", "agentId"] },
+        expectedStageId: { type: "string", format: "uuid" },
+        expectedReturnAssigneeAgentId: { type: "string", format: "uuid" },
+      },
+    });
+    expect(guarded.properties.returnAssignee.nullable).not.toBe(true);
+    for (const branch of schema.oneOf.slice(0, 3)) {
       expect(branch.additionalProperties).toBe(false);
       for (const key of branch.required) {
         expect(branch.properties[key]).toMatchObject({

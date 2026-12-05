@@ -12,6 +12,7 @@ import {
   resolvePullRequestHeadCi,
   resolvePullRequestHeadFailedChecks,
 } from "./github-ci.js";
+import { decideReviewCiWaitTick, decideStalledReviewRecovery } from "./policy.js";
 
 // myrmidon(OPE-10045, OPE-10063): the CI read of a PR head never touches the
 // network in tests. CI of the head is finished only by its final `CI result`
@@ -143,7 +144,7 @@ describe("resolvePullRequestHeadCi", () => {
 
   it("excludes a queued post-verdict workflow only with exact-head workflow provenance", async () => {
     const label = { name: "sync review label", status: "queued", conclusion: null, check_suite: { id: 42 } };
-    const build = { name: "build", status: "completed", conclusion: "success" };
+    const build = { name: "build", head_sha: "abc123", status: "completed", conclusion: "success" };
     const workflowRuns = "/repos/acme/app/actions/runs?head_sha=abc123&per_page=100";
     const resolve = (runs: unknown[], workflow: unknown) => resolvePullRequestHeadCi({
       reference, token: "token", fetch: fakeFetch({
@@ -156,7 +157,11 @@ describe("resolvePullRequestHeadCi", () => {
     const provenance = { total_count: 1, workflow_runs: [{ check_suite_id: 42, head_sha: "abc123", event: "pull_request", path: ".github/workflows/review-label-sync.yml" }] };
     expect(await resolve([build, label], provenance)).toMatchObject({ state: "complete", finalCheckConclusion: "success" });
     for (const conclusion of ["failure", "cancelled"]) {
-      expect(await resolve([{ ...build, conclusion }, label], provenance)).toMatchObject({ state: "pending" });
+      const red = await resolve([{ ...build, conclusion }, label], provenance);
+      expect(red).toEqual({ state: "complete", headSha: "abc123", finalCheckConclusion: "failure" });
+      expect(decideStalledReviewRecovery({ ci: red.state, ciWaitsUsed: 1, decisionRewakesUsed: 1 }).kind).toBe("retry_decision");
+      expect(decideReviewCiWaitTick({ ci: red.state, headFinalCheck: "red", critical: false, attempt: 1 })).toBe("wait_red");
+      expect(decideReviewCiWaitTick({ ci: red.state, headFinalCheck: "red", critical: true, attempt: 1 })).toBe("wake");
     }
     expect(await resolve([{ ...build, status: "queued", conclusion: null }, label], provenance)).toMatchObject({ state: "pending" });
     expect(await resolve([build, label], { total_count: 1, workflow_runs: [{ ...provenance.workflow_runs[0], path: ".github/workflows/ci.yml" }] })).toMatchObject({ state: "pending" });
@@ -1108,7 +1113,7 @@ describe("createReviewPullRequestCiResolver", () => {
             { name: "build (aarch64_cortex-a53)", status: "completed", conclusion: "success" },
             { name: "lint-and-test", status: "completed", conclusion: "success" },
             { name: "build (x86_64)", status: "completed", conclusion: "success" },
-          ],
+          ].map((check) => ({ ...check, head_sha: "abc123" })),
         },
       }),
     });
@@ -1116,6 +1121,7 @@ describe("createReviewPullRequestCiResolver", () => {
       state: "complete",
       pullRequestUrl: "https://github.com/acme/app/pull/7",
       headSha: "abc123",
+      finalCheckConclusion: "success",
     });
   });
 

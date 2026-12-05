@@ -153,6 +153,16 @@ export const githubAppEntrySchema = z
 
 export const MAX_GITHUB_APPS = 20;
 
+const patCommitIdentityOverrideSchema = z.object({
+  agentId: z.string().uuid(),
+  repository: z.string().trim().toLowerCase().refine((value) =>
+    isValidRepoPattern(value) && !value.includes("*") && normalizeGitHubRepository(value) === value,
+  { message: "Use an exact owner/repo without a .git suffix" }),
+  name: z.string().trim().min(1).max(100).refine((value) => !/[\x00-\x1f\x7f<>]/.test(value),
+    { message: "Use a single-line Git name without angle brackets" }),
+  email: z.string().trim().max(254).email(),
+}).strict();
+
 /** A PAT is a static company secret, scoped to one repo set and agent set. */
 export const githubPatEntrySchema = z.object({
   id: z.string().uuid(),
@@ -160,7 +170,18 @@ export const githubPatEntrySchema = z.object({
   tokenSecretId: z.string().uuid(),
   agentIds: z.array(z.string().uuid()).max(500).default([]),
   allowedRepos: z.array(repoPatternSchema).max(MAX_ALLOWED_REPOS).default([]),
-}).strict();
+  commitIdentityOverrides: z.array(patCommitIdentityOverrideSchema).max(MAX_SCOPE_ENTRIES).optional(),
+}).strict().superRefine((entry, ctx) => {
+  const seen = new Set<string>();
+  entry.commitIdentityOverrides?.forEach((override, index) => {
+    const key = `${override.agentId}:${override.repository}`;
+    if (seen.has(key) || !entry.agentIds.includes(override.agentId) || !isRepositoryAllowed(entry.allowedRepos, override.repository)) {
+      ctx.addIssue({ code: "custom", path: ["commitIdentityOverrides", index],
+        message: "Use one override per agent and exact repository already allowed by this PAT entry" });
+    }
+    seen.add(key);
+  });
+});
 
 export type GitHubPatEntry = z.output<typeof githubPatEntrySchema>;
 

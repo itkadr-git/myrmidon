@@ -268,7 +268,8 @@ RUN PYTHONDONTWRITEBYTECODE=1 /opt/hermes-src/.venv/bin/python /tmp/patch-tests/
 # cwd + MYRMIDON_TASK_WORKSPACE per run, fall back to /scratch with a warning on
 # exit codes 3/4/5, and be a no-op — never an inherited stale value — without
 # the field.
-RUN PYTHONDONTWRITEBYTECODE=1 /opt/hermes-src/.venv/bin/python /tmp/patch-tests/run_workspace_open.py /opt/hermes-src
+RUN PYTHONDONTWRITEBYTECODE=1 /opt/hermes-src/.venv/bin/python /tmp/patch-tests/run_workspace_open.py /opt/hermes-src \
+ && PYTHONDONTWRITEBYTECODE=1 /opt/hermes-src/.venv/bin/python /tmp/patch-tests/offline_workspace.py /opt/hermes-src
 # myrmidon(G1): behaviour regression for 11-run-scoped-github-launcher.patch
 # (NONCONTAINER-GITHUB-LAUNCHER): the github_launcher body field stages the
 # managed git/gh wrappers and the credential helper under the run's own
@@ -361,6 +362,13 @@ RUN PYTHONDONTWRITEBYTECODE=1 /opt/hermes-src/.venv/bin/python /tmp/patch-tests/
 # an HTTP-200 content_filter refusal re-issues the same model call (twice at most) in the same
 # turn before it ends the run.
 RUN PYTHONDONTWRITEBYTECODE=1 /opt/hermes-src/.venv/bin/python /tmp/patch-tests/content_filter_retry.py /opt/hermes-src
+# myrmidon(G1): exercise the real Anthropic SDK without adding the optional
+# provider to the shipped venv. Resolve the test environment from Hermes' lock.
+RUN UV_PROJECT_ENVIRONMENT=/tmp/compression-fallback-venv uv sync --frozen \
+      --extra sms --extra mcp --extra anthropic --python /usr/local/bin/python3 \
+ && PYTHONDONTWRITEBYTECODE=1 /tmp/compression-fallback-venv/bin/python \
+      /tmp/patch-tests/compression_fallback_route.py /opt/hermes-src \
+ && rm -rf /tmp/compression-fallback-venv
 # myrmidon(G1): names imported inside functions of the patched modules resolve too
 # (the import smoke above runs only top-level imports; a missing lazily imported name
 # broke every run of the 1.6.0 dev image while the build passed).
