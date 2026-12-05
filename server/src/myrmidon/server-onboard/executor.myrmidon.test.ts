@@ -4,11 +4,33 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { MockSshExecutor } from "../../services/fleet/mock-ssh-executor.js";
+import { newOnboardJob } from "./domain.js";
 import { defaultGenerateKeyPair, FleetOnboardExecutor, type ExecutorReporter } from "./executor.js";
 import type { OnboardJobClaim } from "./store.js";
 
 const companyId = "11111111-1111-4111-8111-111111111111";
 const serverId = "22222222-2222-4222-8222-222222222222";
+
+function createExecutorClaim(kind: OnboardJobClaim["job"]["kind"], steps: string[]): Parameters<FleetOnboardExecutor["execute"]>[0] {
+  return {
+    job: { ...newOnboardJob({ companyId, serverId, kind, createdBy: null }), status: "claimed" },
+    server: {
+      id: serverId,
+      slug: "test-server",
+      hostname: "example.com",
+      port: 22,
+      username: "root",
+      protocol: "ssh",
+      passwordSecretKey: null,
+      keepPassword: true,
+      accessKeySecretKey: "fleet-test-server-access-key",
+      hostKeyFingerprint: "SHA256:testfingerprint123456789",
+    },
+    steps,
+    options: { keepPassword: true, installDocker: false, role: "build-runner" },
+    secretValues: { accessKey: "test-key" },
+  };
+}
 
 class VerifiedMockSsh extends MockSshExecutor {
   constructor(options: string | ConstructorParameters<typeof MockSshExecutor>[0] = "SHA256:testfingerprint123456789") {
@@ -161,6 +183,7 @@ describe("FleetOnboardExecutor (OPE-8840 contract tests)", () => {
     const durablePair = defaultGenerateKeyPair();
     const executor = new FleetOnboardExecutor({
       createSshExecutor: () => mockSsh,
+      skipMonitoring: true,
     });
 
     const mockReporter = createMockReporter();
@@ -745,30 +768,67 @@ esac
     expect(mockReporter.completion?.status).toBe("failed");
   });
 
-  it("handles decommission job cleanup step", async () => {
-    const mockSsh = new VerifiedMockSsh();
-    mockSsh.mockResponse(/docker stop/, { stdout: "", exitCode: 0 });
-    mockSsh.mockResponse(/sed -i/, { stdout: "", exitCode: 0 });
-    mockSsh.mockResponse(/sudo ufw delete allow/, { stdout: "", exitCode: 0 });
-
-    const executor = new FleetOnboardExecutor({
-      createSshExecutor: () => mockSsh,
-    });
+  it.each(["monitoring", "role"])("fails %s rather than claiming unconfigured bootstrap succeeded", async (step) => {
+    const ssh = new VerifiedMockSsh();
     const mockReporter = createMockReporter();
-    const claim: any = {
-      job: { id: "job-5", companyId: "c1", serverId: "s5", kind: "decommission" },
-      server: { hostname: "1.2.3.4", port: 22, username: "root" },
-      steps: ["cleanup"],
-      options: { keepPassword: true },
-      secretValues: { accessKey: "key" },
-    };
-
+    const executor = new FleetOnboardExecutor({ createSshExecutor: () => ssh });
+    const claim = createExecutorClaim("onboard", [step]);
     const result = await executor.execute(claim, mockReporter.reporter);
     expect(result.status).toBe("failed");
-    // Without an ownership inventory, cleanup must fail without touching workloads.
-    expect(mockSsh.hasExecuted("docker stop $(docker ps -q) 2>/dev/null || true")).toBe(false);
-    expect(mockReporter.steps).toEqual([
-      { step: "cleanup", result: "failed", detail: expect.stringContaining("ownership inventory") },
+    expect(mockReporter.steps).toEqual([{ step, result: "failed", detail: expect.stringContaining("not configured") }]);
+    expect(mockReporter.completion?.status).toBe("failed");
+  });
+
+  it("reports explicit opt-outs for monitoring and a non-generic role as skipped", async () => {
+    const ssh = new VerifiedMockSsh();
+    const reporter = createMockReporter();
+    const executor = new FleetOnboardExecutor({
+      createSshExecutor: () => ssh,
+      skipMonitoring: true,
+      skipRoleBootstrap: true,
+    });
+    const result = await executor.execute(createExecutorClaim("onboard", ["monitoring", "role"]), reporter.reporter);
+    expect(result.status).toBe("succeeded");
+    expect(reporter.steps).toEqual([
+      { step: "monitoring", result: "skipped", detail: expect.stringContaining("explicitly disabled") },
+      { step: "role", result: "skipped", detail: expect.stringContaining("explicitly disabled") },
     ]);
+    expect(ssh.getExecutedCommands()).toHaveLength(0);
+  });
+
+  describe("decommission inventory contract", () => {
+    const resource = { kind: "role_container" as const, containerId: "a".repeat(64) };
+    const secondResource = { ...resource, containerId: "b".repeat(64) };
+    const inventory = {
+      version: 1 as const,
+      companyId,
+      serverId,
+      resources: [resource, secondResource].map((resource) => ({ jobId: serverId, resource })),
+    };
+    const claim = {
+      ...createExecutorClaim("decommission", ["cleanup"]),
+      ownershipInventory: inventory,
+    };
+
+    it.each([null, { ...inventory, serverId: companyId }])("rejects missing or foreign inventory before SSH", async (ownershipInventory) => {
+      const reporter = createMockReporter();
+      const executor = new FleetOnboardExecutor({ createSshExecutor: () => { throw new Error("Unexpected SSH"); } });
+      const result = await executor.execute({ ...claim, ownershipInventory }, reporter.reporter);
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/ownership inventory/i);
+    });
+
+    it.each([0, 1])("reports cleanup command exit %s and stops on failure", async (exitCode) => {
+      const ssh = new VerifiedMockSsh();
+      ssh.mockResponse(/docker container rm/, { stdout: "", exitCode });
+      const reporter = createMockReporter();
+      const executor = new FleetOnboardExecutor({ createSshExecutor: () => ssh });
+      const result = await executor.execute(claim, reporter.reporter);
+      expect(ssh.getExecutedCommands()).toHaveLength(exitCode === 0 ? 2 : 1);
+      expect(ssh.hasExecuted(resource.containerId)).toBe(true);
+      expect(ssh.hasExecuted(secondResource.containerId)).toBe(exitCode === 0);
+      expect(result.status).toBe(exitCode === 0 ? "succeeded" : "failed");
+      expect(reporter.steps.map(({ result }) => result)).toEqual([exitCode === 0 ? "ok" : "failed"]);
+    });
   });
 });
