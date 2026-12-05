@@ -1,8 +1,28 @@
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { issueWorkProducts } from "@myrmidon/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+
+const readPrHead = vi.hoisted(() => vi.fn());
+
+vi.mock("../services/github-pull-request-ci.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/github-pull-request-ci.js")>();
+  return {
+    ...actual,
+    createPullRequestCiResolver: (...[db, options]: Parameters<typeof actual.createPullRequestCiResolver>) =>
+      actual.createPullRequestCiResolver(db, {
+        ...options,
+        prResolver: (_companyId, ref) => readPrHead(ref.number),
+        tokenProvider: async () => "test-token",
+        fetch: async () => Response.json({
+          total_count: 1,
+          check_runs: [{ id: 1, name: "CI result", status: "completed", conclusion: "success" }],
+        }),
+      }),
+  };
+});
 
 const mockIssueService = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -284,6 +304,54 @@ describe.sequential("issue goal context routes", () => {
       status: legacyProjectLinkedIssue.status,
     });
     expect(issue).not.toHaveProperty("productivityReview");
+  });
+
+  function seedCiProducts(primaryUrl: string) {
+    const emptyQuery = mockDb.select();
+    mockDb.select.mockImplementation(() => ({
+      ...emptyQuery,
+      from: (table: unknown) => table === issueWorkProducts
+        ? { where: async () => [
+          { type: "pull_request", status: "draft", url: "https://github.com/test-org/heartbeat-ci/pull/3320" },
+          { type: "pull_request", status: "open", isPrimary: true, url: primaryUrl },
+        ] }
+        : emptyQuery,
+    }));
+  }
+
+  it("keeps completed primary CI in heartbeat context when secondary CI misses the deadline", async () => {
+    seedCiProducts("https://github.com/test-org/heartbeat-ci/pull/2824");
+    let markSecondaryStarted = () => {};
+    const secondaryStarted = new Promise<void>((resolve) => { markSecondaryStarted = resolve; });
+    readPrHead.mockImplementation(async (pullNumber: number) => {
+      if (pullNumber === 3320) {
+        markSecondaryStarted();
+        return new Promise(() => {});
+      }
+      return { headSha: "a".repeat(40), headRef: "primary" };
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const response = request(createApp()).get(`/api/issues/${legacyProjectLinkedIssue.id}/heartbeat-context`)
+        .then((result) => result);
+      await Promise.race([secondaryStarted, response]);
+      await vi.advanceTimersByTimeAsync(12_000);
+      const res = await response;
+      expect(res.status).toBe(200);
+      expect(res.body.ciResult).toMatchObject({ pullNumber: 2824, conclusion: "success" });
+      expect(res.body.pullRequestsCi.map((ci: { pullNumber: number }) => ci.pullNumber)).toEqual([2824]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows readable secondary CI without an aggregate verdict when the primary URL is unreadable", async () => {
+    seedCiProducts("unreadable");
+    readPrHead.mockResolvedValue({ headSha: "b".repeat(40), headRef: "secondary" });
+    const res = await request(createApp()).get(`/api/issues/${legacyProjectLinkedIssue.id}/heartbeat-context`);
+    expect(res.status).toBe(200);
+    expect(res.body.ciResult).toBeNull();
+    expect(res.body.pullRequestsCi).toMatchObject([{ pullNumber: 3320, conclusion: "success", secondary: true }]);
   });
 
   it("surfaces the project goal from GET /issues/:id when the issue has no direct goal", async () => {
