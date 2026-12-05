@@ -3515,8 +3515,30 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const gatewayReadyTimeoutMs = resolveGatewayReadyTimeoutMs(ctx.config.gatewayReadyTimeoutMs);
   const createStartMs = Date.now();
   let created: unknown;
+  let inventorySupported = false;
   while (true) {
     try {
+      // Upgrade the worker first. An old gateway can ignore the new field;
+      // never POST a managed run unless the target advertises this contract.
+      if (paperclipSkillsField !== undefined && !inventorySupported) {
+        const capabilities = asRecord(await fetchJson(apiUrl(baseUrl, "/v1/health"), {
+          method: "GET",
+          headers: runHeaders,
+          signal: createSignal,
+        }));
+        if (capabilities?.paperclip_skills_inventory !== 2) {
+          return {
+            exitCode: 1,
+            signal: null,
+            timedOut: false,
+            errorCode: "paperclip_skills_unavailable",
+            errorMessage: "Hermes gateway does not support full managed skill delivery; upgrade the worker first.",
+            provider: "hermes_gateway",
+            sessionParams: { strategy },
+          };
+        }
+        inventorySupported = true;
+      }
       created = await fetchJson(createRunUrl, {
         method: "POST",
         headers: runHeaders,
