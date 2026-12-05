@@ -124,6 +124,12 @@ must keep the profile out even when the caller claims Git purpose. The isolated
 launcher suite separately checks neighboring process and hook/signer isolation.
 Do not print environments, broker responses, or tokens in verification evidence.
 
+This server-only profile is separate from `pats[].commitIdentityOverrides`:
+that setting belongs to an existing PAT grant and supplies attribution to managed
+commits when that grant is selected. The server profile also supports an
+App, but only for isolated `commit-tree`. Neither setting grants access. A
+release tag or this guide does not deploy or enable either feature.
+
 ### QA checklist for scoped attribution
 
 1. Use only the temporary repositories and synthetic PAT/App fixtures in CI.
