@@ -21,6 +21,11 @@ const INPUT_OVERFLOW_PATTERNS: ReadonlyArray<{
   re: RegExp;
 }> = [
   {
+    provider: "hermes",
+    pattern: "Context compression could not bring this session under the model's context window",
+    re: /^Context compression could not bring this session under the model's context window \(/im,
+  },
+  {
     provider: "dashscope",
     pattern: "Range of input length should be",
     re: /range of input length should be/i,

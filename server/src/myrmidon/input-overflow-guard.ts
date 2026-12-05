@@ -41,6 +41,7 @@ function str(value: unknown): string | null {
 /** Match by persisted family first, then by the provider wording. */
 export function detectInputOverflowRun(run: OverflowRunShape): InputOverflowMatch | null {
   const result = run.resultJson ?? {};
+  if (str(result.errorFamily) === "permanent_config_error") return null;
   const textMatch = classifyInputOverflow(
     run.error,
     str(result.errorMessage),
@@ -115,6 +116,32 @@ export async function countInputOverflowFailures(
       ),
     );
   return row?.count ?? 0;
+}
+
+/** Recover the next route from terminal failures, not from task-session cache mutations. */
+export async function readOverflowSessionGeneration(
+  db: Pick<Db, "select">,
+  input: { companyId: string; agentId: string; issueId: string },
+): Promise<{ next: number; legacy: number }> {
+  const generation = sql`${heartbeatRuns.resultJson} -> 'dispatchedIssueSessionGeneration'`;
+  const [row] = await db.select({
+    next: sql<number>`coalesce(max(case when jsonb_typeof(${generation}) = 'number'
+      then (${generation})::int + 1 end), 1)::int`,
+    legacy: sql<number>`count(*) filter (where ${generation} is null)::int`,
+  }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.status, "failed"),
+    sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${input.issueId}`,
+    sql`(${heartbeatRuns.resultJson} ->> 'errorFamily' = ${INPUT_OVERFLOW_ERROR_FAMILY}
+      or (${heartbeatRuns.resultJson} ->> 'errorFamily' is null and
+        ${legacyHermesCompressionOverflowSql()}))`,
+  ));
+  return { next: row?.next ?? 1, legacy: row?.legacy ?? 0 };
+}
+
+export function legacyHermesCompressionOverflowSql() {
+  return sql`${heartbeatRuns.error} ~* ${"(^|\n)Context compression could not bring this session under the model's context window [(]"}`;
 }
 
 export function buildInputOverflowAttentionComment(input: {

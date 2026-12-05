@@ -26,6 +26,7 @@ import { and, desc, eq, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@myrmidon/db";
 import { heartbeatRunEvents, heartbeatRuns, litellmModels } from "@myrmidon/db";
 import { liveSavedSetting } from "../behavior-settings/live.js";
+import { detectInputOverflowRun } from "../input-overflow-guard.js";
 import {
   DEFAULT_CHARS_PER_TOKEN,
   DEFAULT_INPUT_LIMIT_SAFETY,
@@ -143,6 +144,7 @@ export interface SessionPromptEstimate {
 export interface InputLimitHistory {
   /** Fresh sessions already started for this task because of the input limit. */
   priorResets: number;
+  routeGeneration: number;
   /** When the run that started the newest of them was created (that run is the new session's first); null when there is none. */
   lastResetAt: Date | null;
 }
@@ -154,8 +156,9 @@ export async function loadInputLimitHistory(
 ): Promise<InputLimitHistory> {
   const [row] = await db
     .select({
-      count: sql<number>`count(*)::int`,
+      count: sql<number>`count(distinct ${heartbeatRuns.id}) filter (where ${heartbeatRunEvents.payload} -> ${INPUT_LIMIT_EVENT_KEY} ->> 'routeGeneration' is null)::int`,
       lastAt: sql<Date | string | null>`max(${heartbeatRuns.createdAt})`,
+      routeGeneration: sql<number>`coalesce(max((${heartbeatRunEvents.payload} -> ${INPUT_LIMIT_EVENT_KEY} ->> 'routeGeneration')::int), 1)::int`,
     })
     .from(heartbeatRunEvents)
     .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId))
@@ -171,6 +174,7 @@ export async function loadInputLimitHistory(
   const lastAt = row?.lastAt ? new Date(row.lastAt) : null;
   return {
     priorResets: row?.count ?? 0,
+    routeGeneration: row?.routeGeneration ?? 1,
     lastResetAt: lastAt && Number.isFinite(lastAt.getTime()) ? lastAt : null,
   };
 }
@@ -184,7 +188,8 @@ export async function estimateSessionPromptTokens(
     .select({
       usageJson: heartbeatRuns.usageJson,
       resultJson: heartbeatRuns.resultJson,
-      errorFamily: sql<string | null>`${heartbeatRuns.resultJson} ->> 'errorFamily'`,
+      error: heartbeatRuns.error,
+      status: heartbeatRuns.status,
     })
     .from(heartbeatRuns)
     .where(
@@ -204,7 +209,7 @@ export async function estimateSessionPromptTokens(
   let runs = 0;
   for (const row of rows) {
     // A run the provider rejected as too long ended its session: the next one started fresh.
-    if (row.errorFamily === "input_overflow") break;
+    if (row.status === "failed" && detectInputOverflowRun({ error: row.error, resultJson: row.resultJson })) break;
     const tokens = promptTokensOf(row.usageJson, row.resultJson);
     if (tokens <= 0) continue;
     if (runs === 0) lastPromptTokens = tokens;
@@ -238,6 +243,7 @@ export interface InputLimitPlan {
   priorResets: number;
   /** The generation this run's session key needs because of the input limit (1 = none). */
   generation: number;
+  routeGeneration: number;
 }
 
 /**
@@ -259,7 +265,7 @@ export async function planInputLimit(
   const settings = input.settings ?? readInputLimitSettings();
   const hint = await resolveInputLimitHint(db, input.adapterConfig, settings);
   if (!hint || !input.issueId) {
-    return { hint, decision: { reset: false }, priorResets: 0, generation: 1 };
+    return { hint, decision: { reset: false }, priorResets: 0, generation: 1, routeGeneration: 1 };
   }
   const history = await loadInputLimitHistory(db, {
     companyId: input.companyId,
@@ -275,7 +281,7 @@ export async function planInputLimit(
   });
   const decision = decideSessionReset(hint, estimate);
   const generation = 1 + input.overflowFailures + history.priorResets + (decision.reset ? 1 : 0);
-  return { hint, decision, priorResets: history.priorResets, generation };
+  return { hint, decision, priorResets: history.priorResets, generation, routeGeneration: history.routeGeneration };
 }
 
 export { INPUT_LIMIT_CONFIG_KEY };

@@ -17,7 +17,7 @@
 // the threshold yields the same next generation — so a cache that is a little
 // stale can only make the same decision twice, never a wrong one.
 
-import { and, desc, eq, like, or } from "drizzle-orm";
+import { and, desc, eq, like, or, sql } from "drizzle-orm";
 
 import { heartbeatRuns, type Db } from "@myrmidon/db";
 
@@ -97,6 +97,7 @@ export function createDbSessionGenerationStateReader(db: Db): SessionGenerationS
             eq(heartbeatRuns.companyId, query.companyId),
             eq(heartbeatRuns.agentId, query.agentId),
             or(
+              sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${query.issueId} and ${heartbeatRuns.resultJson} ? 'dispatchedIssueSessionGeneration'`,
               like(heartbeatRuns.sessionIdAfter, `${prefix}%`),
               like(heartbeatRuns.sessionIdBefore, `${prefix}%`),
             ),
@@ -110,6 +111,7 @@ export function createDbSessionGenerationStateReader(db: Db): SessionGenerationS
         createdAt: row.createdAt,
         sessionIdAfter: row.sessionIdAfter,
         sessionIdBefore: row.sessionIdBefore,
+        dispatchedIssueSessionGeneration: (row.resultJson as { dispatchedIssueSessionGeneration?: number } | null)?.dispatchedIssueSessionGeneration,
         resultSummary: readRunSummary(row.resultJson),
       }));
       return reduceSessionGenerationRows({ rows: reduced, sessionKeyPrefix: prefix });
