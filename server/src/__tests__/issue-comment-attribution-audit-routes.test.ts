@@ -250,6 +250,10 @@ describeEmbeddedPostgres("issue comment attribution and patch audit routes", () 
   it("clears only a cancelled issue's residual responsible user with a single admin audit receipt", async () => {
     const fixture = await seed();
     const { company, issue, boardUserId, responsibleUserId } = fixture;
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: boardUserId,
+      status: "active", membershipRole: "admin",
+    });
     await db.update(issues).set({ status: "cancelled", assigneeAgentId: null, responsibleUserId })
       .where(eq(issues.id, issue.id));
     const [history] = await db.insert(issueComments).values({
@@ -274,8 +278,13 @@ describeEmbeddedPostgres("issue comment attribution and patch audit routes", () 
     await request(boardApp).patch(path).send({ responsibleUserId: null }).expect(200);
     expect((await request(boardApp).get(path)).body.responsibleUserId).toBe(responsibleUserId);
 
-    const otherBefore = await db.select().from(issues).where(eq(issues.companyId, company.id));
-    const other = otherBefore.find((row) => row.id !== issue.id)!;
+    const [assigned] = await db.insert(issues).values({
+      companyId: company.id, identifier: `${company.issuePrefix}-3`, title: "Assigned cancellation",
+      status: "cancelled", assigneeUserId: boardUserId, responsibleUserId,
+    }).returning();
+    const otherBefore = (await db.select().from(issues).where(eq(issues.companyId, company.id)))
+      .filter((row) => row.id !== issue.id);
+    const other = otherBefore.find((row) => row.status === "in_progress")!;
     const memberApp = await createApp(db, {
       ...admin, companyIds: [company.id],
       memberships: [{ companyId: company.id, status: "active", membershipRole: "member" }],
@@ -289,6 +298,7 @@ describeEmbeddedPostgres("issue comment attribution and patch audit routes", () 
     await request(keyApp).post(repair).expect(403);
     await request(await createApp(db, agentActor(fixture))).post(repair).expect(403);
     await request(boardApp).post(`/api/issues/${other.id}/admin/clear-cancelled-responsible-user`).expect(409);
+    await request(boardApp).post(`/api/issues/${assigned.id}/admin/clear-cancelled-responsible-user`).expect(409);
     expect((await request(boardApp).get(path)).body.responsibleUserId).toBe(responsibleUserId);
 
     const wakeup = vi.mocked((await import("../services/issue-assignment-wakeup.js")).queueIssueAssignmentWakeup);
@@ -304,7 +314,9 @@ describeEmbeddedPostgres("issue comment attribution and patch audit routes", () 
     await request(boardApp).post(repair).expect(200, { changed: false });
     expect((await request(boardApp).get(path)).body.updatedAt).toBe(after.body.updatedAt);
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issue.id))).toEqual([history]);
-    expect(await db.select().from(issues).where(eq(issues.id, other.id))).toEqual([other]);
+    for (const untouched of otherBefore) {
+      expect(await db.select().from(issues).where(eq(issues.id, untouched.id))).toEqual([untouched]);
+    }
     expect(wakeup).not.toHaveBeenCalled();
     expect(await db.select().from(heartbeatRuns)).toEqual([fixture.run]);
 
