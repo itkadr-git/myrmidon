@@ -247,6 +247,75 @@ describeEmbeddedPostgres("issue comment attribution and patch audit routes", () 
     ]));
   }, 30_000);
 
+  it("clears only a cancelled issue's residual responsible user with a single admin audit receipt", async () => {
+    const fixture = await seed();
+    const { company, issue, boardUserId, responsibleUserId } = fixture;
+    await db.update(issues).set({ status: "cancelled", assigneeAgentId: null, responsibleUserId })
+      .where(eq(issues.id, issue.id));
+    const [history] = await db.insert(issueComments).values({
+      issueId: issue.id,
+      companyId: company.id,
+      authorUserId: boardUserId,
+      body: "Cancellation history",
+    }).returning();
+    const admin = {
+      type: "board",
+      userId: boardUserId,
+      source: "session",
+      companyIds: [company.id],
+      memberships: [{ companyId: company.id, status: "active", membershipRole: "admin" }],
+    } satisfies Express.Request["actor"];
+    const boardApp = await createApp(db, admin);
+    const path = `/api/issues/${issue.id}`;
+    const repair = `/api/issues/${issue.identifier}/admin/clear-cancelled-responsible-user`;
+    const before = await request(boardApp).get(path);
+    expect(before.status, JSON.stringify(before.body)).toBe(200);
+    expect(before.body).toMatchObject({ status: "cancelled", responsibleUserId });
+    await request(boardApp).patch(path).send({ responsibleUserId: null }).expect(200);
+    expect((await request(boardApp).get(path)).body.responsibleUserId).toBe(responsibleUserId);
+
+    const otherBefore = await db.select().from(issues).where(eq(issues.companyId, company.id));
+    const other = otherBefore.find((row) => row.id !== issue.id)!;
+    const memberApp = await createApp(db, {
+      ...admin, companyIds: [company.id],
+      memberships: [{ companyId: company.id, status: "active", membershipRole: "member" }],
+    });
+    const outsiderApp = await createApp(db, { ...admin, companyIds: [], memberships: [] });
+    const keyApp = await createApp(db, {
+      ...admin, source: "board_key", companyIds: [company.id], memberships: [...admin.memberships],
+    });
+    await request(memberApp).post(repair).expect(403);
+    await request(outsiderApp).post(repair).expect(404);
+    await request(keyApp).post(repair).expect(403);
+    await request(await createApp(db, agentActor(fixture))).post(repair).expect(403);
+    await request(boardApp).post(`/api/issues/${other.id}/admin/clear-cancelled-responsible-user`).expect(409);
+    expect((await request(boardApp).get(path)).body.responsibleUserId).toBe(responsibleUserId);
+
+    const wakeup = vi.mocked((await import("../services/issue-assignment-wakeup.js")).queueIssueAssignmentWakeup);
+    wakeup.mockClear();
+    // Concurrent repeats must not duplicate the audit or touch the row twice.
+    const repairs = await Promise.all([request(boardApp).post(repair), request(boardApp).post(repair)]);
+    expect(repairs.map((res) => [res.status, res.body.changed]).sort()).toEqual([[200, false], [200, true]]);
+    const after = await request(boardApp).get(path);
+    expect(after.status, JSON.stringify(after.body)).toBe(200);
+    expect(after.body).toMatchObject({
+      status: "cancelled", assigneeAgentId: null, assigneeUserId: null, responsibleAgentId: null, responsibleUserId: null,
+    });
+    await request(boardApp).post(repair).expect(200, { changed: false });
+    expect((await request(boardApp).get(path)).body.updatedAt).toBe(after.body.updatedAt);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issue.id))).toEqual([history]);
+    expect(await db.select().from(issues).where(eq(issues.id, other.id))).toEqual([other]);
+    expect(wakeup).not.toHaveBeenCalled();
+    expect(await db.select().from(heartbeatRuns)).toEqual([fixture.run]);
+
+    const activity = await request(boardApp).get(`${path}/activity`).expect(200);
+    expect(activity.body.filter((entry: { action: string }) => entry.action === "issue.cancelled_responsible_user_cleared"))
+      .toEqual([expect.objectContaining({
+        companyId: company.id, actorType: "user", actorId: boardUserId, entityType: "issue", entityId: issue.id,
+        details: { changes: { responsibleUserId: { from: responsibleUserId, to: null } } },
+      })]);
+  }, 30_000);
+
   it("rejects and audits an agent-supplied onBehalfOfUserId", async () => {
     const fixture = await seed();
     const response = await request(await createApp(db, agentActor(fixture)))
