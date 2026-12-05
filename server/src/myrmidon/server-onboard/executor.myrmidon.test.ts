@@ -4,11 +4,33 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { MockSshExecutor } from "../../services/fleet/mock-ssh-executor.js";
+import { newOnboardJob } from "./domain.js";
 import { defaultGenerateKeyPair, FleetOnboardExecutor, type ExecutorReporter } from "./executor.js";
 import type { OnboardJobClaim } from "./store.js";
 
 const companyId = "11111111-1111-4111-8111-111111111111";
 const serverId = "22222222-2222-4222-8222-222222222222";
+
+function createExecutorClaim(kind: OnboardJobClaim["job"]["kind"], steps: string[]): Parameters<FleetOnboardExecutor["execute"]>[0] {
+  return {
+    job: { ...newOnboardJob({ companyId, serverId, kind, createdBy: null }), status: "claimed" },
+    server: {
+      id: serverId,
+      slug: "test-server",
+      hostname: "example.com",
+      port: 22,
+      username: "root",
+      protocol: "ssh",
+      passwordSecretKey: null,
+      keepPassword: true,
+      accessKeySecretKey: "fleet-test-server-access-key",
+      hostKeyFingerprint: "SHA256:testfingerprint123456789",
+    },
+    steps,
+    options: { keepPassword: true, installDocker: false, role: "build-runner" },
+    secretValues: { accessKey: "test-key" },
+  };
+}
 
 class VerifiedMockSsh extends MockSshExecutor {
   constructor(options: string | ConstructorParameters<typeof MockSshExecutor>[0] = "SHA256:testfingerprint123456789") {
@@ -750,27 +772,43 @@ esac
     const ssh = new VerifiedMockSsh();
     const mockReporter = createMockReporter();
     const executor = new FleetOnboardExecutor({ createSshExecutor: () => ssh });
-    const claim = {
-      job: { id: "bootstrap-job", companyId, serverId, kind: "onboard" },
-      server: { hostname: "example.com", port: 22, username: "root" },
-      steps: [step], options: { keepPassword: true, role: "build-runner" },
-      secretValues: { accessKey: "key" },
-    } as OnboardJobClaim & { secretValues: Record<string, string> };
+    const claim = createExecutorClaim("onboard", [step]);
     const result = await executor.execute(claim, mockReporter.reporter);
     expect(result.status).toBe("failed");
     expect(mockReporter.steps).toEqual([{ step, result: "failed", detail: expect.stringContaining("not configured") }]);
     expect(mockReporter.completion?.status).toBe("failed");
   });
 
+  it("reports explicit opt-outs for monitoring and a non-generic role as skipped", async () => {
+    const ssh = new VerifiedMockSsh();
+    const reporter = createMockReporter();
+    const executor = new FleetOnboardExecutor({
+      createSshExecutor: () => ssh,
+      skipMonitoring: true,
+      skipRoleBootstrap: true,
+    });
+    const result = await executor.execute(createExecutorClaim("onboard", ["monitoring", "role"]), reporter.reporter);
+    expect(result.status).toBe("succeeded");
+    expect(reporter.steps).toEqual([
+      { step: "monitoring", result: "skipped", detail: expect.stringContaining("explicitly disabled") },
+      { step: "role", result: "skipped", detail: expect.stringContaining("explicitly disabled") },
+    ]);
+    expect(ssh.getExecutedCommands()).toHaveLength(0);
+  });
+
   describe("decommission inventory contract", () => {
     const resource = { kind: "role_container" as const, containerId: "a".repeat(64) };
-    const inventory = { version: 1 as const, companyId, serverId, resources: [{ jobId: serverId, resource }] };
+    const secondResource = { ...resource, containerId: "b".repeat(64) };
+    const inventory = {
+      version: 1 as const,
+      companyId,
+      serverId,
+      resources: [resource, secondResource].map((resource) => ({ jobId: serverId, resource })),
+    };
     const claim = {
-      job: { id: "decommission", companyId, serverId, kind: "decommission" },
-      server: { id: serverId, hostname: "example.com", port: 22, username: "root", hostKeyFingerprint: "SHA256:testfingerprint123456789" },
-      steps: ["cleanup"], options: { keepPassword: true },
-      secretValues: { accessKey: "test-key" }, ownershipInventory: inventory,
-    } as OnboardJobClaim & { secretValues: Record<string, string> };
+      ...createExecutorClaim("decommission", ["cleanup"]),
+      ownershipInventory: inventory,
+    };
 
     it.each([null, { ...inventory, serverId: companyId }])("rejects missing or foreign inventory before SSH", async (ownershipInventory) => {
       const reporter = createMockReporter();
@@ -786,8 +824,9 @@ esac
       const reporter = createMockReporter();
       const executor = new FleetOnboardExecutor({ createSshExecutor: () => ssh });
       const result = await executor.execute(claim, reporter.reporter);
-      expect(ssh.getExecutedCommands()).toHaveLength(1);
+      expect(ssh.getExecutedCommands()).toHaveLength(exitCode === 0 ? 2 : 1);
       expect(ssh.hasExecuted(resource.containerId)).toBe(true);
+      expect(ssh.hasExecuted(secondResource.containerId)).toBe(exitCode === 0);
       expect(result.status).toBe(exitCode === 0 ? "succeeded" : "failed");
       expect(reporter.steps.map(({ result }) => result)).toEqual([exitCode === 0 ? "ok" : "failed"]);
     });
