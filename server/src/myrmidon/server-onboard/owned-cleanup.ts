@@ -32,11 +32,16 @@ snapshot() {
   rules=$(ufw status numbered)
   test "$(printf '%s\\n' "$rules" | grep -E '^[[:space:]]*Status:' || true)" = 'Status: active'
 }
+target="^\\[[[:space:]]*[0-9]+\\][[:space:]]+$rule"
+# One server marker may label multiple independently inventoried targets.
+matching_marker() {
+  printf '%s\\n' "$rules" | grep -E "$target[[:space:]]+.*# $marker[[:space:]]*$"
+}
 snapshot
-matches=$(printf '%s\\n' "$rules" | grep -E "# $marker[[:space:]]*$" || true)
+matches=$(matching_marker || true)
 [ -n "$matches" ] || exit 0
-v4="^\\[[[:space:]]*[0-9]+\\][[:space:]]+$rule[[:space:]]+ALLOW IN[[:space:]]+Anywhere"
-v6="^\\[[[:space:]]*[0-9]+\\][[:space:]]+$rule \\(v6\\)[[:space:]]+ALLOW IN[[:space:]]+Anywhere \\(v6\\)"
+v4="$target[[:space:]]+ALLOW IN[[:space:]]+Anywhere"
+v6="$target \\(v6\\)[[:space:]]+ALLOW IN[[:space:]]+Anywhere \\(v6\\)"
 candidates=$(printf '%s\\n' "$rules" | grep -E "($v4|$v6)([[:space:]]+#.*)?[[:space:]]*$" || true)
 owned=$(printf '%s\\n' "$rules" | grep -E "($v4|$v6)[[:space:]]+# $marker[[:space:]]*$" || true)
 [ "$matches" = "$owned" ] && [ "$candidates" = "$owned" ] || exit 1
@@ -44,7 +49,7 @@ owned=$(printf '%s\\n' "$rules" | grep -E "($v4|$v6)[[:space:]]+# $marker[[:spac
 [ "$(printf '%s\\n' "$owned" | grep -cE "$v6[[:space:]]+#" || true)" -le 1 ]
 ufw --force delete allow "$rule" comment "$marker" >/dev/null
 snapshot
-if printf '%s\\n' "$rules" | grep -Eq "# $marker[[:space:]]*$"; then exit 1; fi`)} sh ${quote(target)} ${quote(resource.marker)}`;
+if matching_marker >/dev/null; then exit 1; fi`)} sh ${quote(target)} ${quote(resource.marker)}`;
         break;
       }
       case "ssh_key":
