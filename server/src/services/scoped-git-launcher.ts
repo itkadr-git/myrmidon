@@ -4,6 +4,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { Db } from "@myrmidon/db";
 import { forbidden, unprocessable } from "../errors.js";
+import { resolveScopedGitCommitProfile } from "../myrmidon/github-shared-identity/broker.js";
 import { normalizeGitHubRepository } from "../myrmidon/github-shared-identity/settings.js";
 import { resolveGitHubOperationCredentials, type GitHubCredentialSummary } from "./github-operation-credentials.js";
 
@@ -22,7 +23,6 @@ type TrustedCheckoutBinding = Scope & Readonly<{ checkout: string }>;
 type LauncherOptions = {
   db: Db;
   privateRoot: string;
-  // OPE-15730 supplies the existing resolver here. This port is not a runtime API.
   resolveProfile?: (scope: Scope, authorization: ProfileAuthorization) => Promise<GitIdentity | undefined>;
 };
 
@@ -102,7 +102,9 @@ async function boundCheckout(privateRoot: string, checkout: string, repository: 
  * provisioning, never from a runtime request. The private root and its parent
  * path must be outside agent mounts and writable only by trusted services.
  */
-export function createScopedGitLauncher({ db, privateRoot, resolveProfile }: LauncherOptions) {
+export function createScopedGitLauncher({
+  db, privateRoot, resolveProfile = (scope, authorization) => resolveScopedGitCommitProfile(db, scope, authorization),
+}: LauncherOptions) {
   return async (binding: TrustedCheckoutBinding, request: unknown): Promise<{ commitSha: string }> => {
     const args = commitArgs(request);
     const { checkout, companyId, agentId, runId, repository } = binding;
@@ -118,7 +120,7 @@ export function createScopedGitLauncher({ db, privateRoot, resolveProfile }: Lau
     const { status, source, repository: authorizedRepository, env } = authorization;
     let profile: GitIdentity | undefined;
     try {
-      profile = await resolveProfile?.(scope, { status, source, repository: authorizedRepository });
+      profile = await resolveProfile(scope, { status, source, repository: authorizedRepository });
     } catch {
       throw unprocessable("Scoped Git profile resolution failed");
     }
