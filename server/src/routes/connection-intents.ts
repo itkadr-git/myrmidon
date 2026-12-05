@@ -4,7 +4,7 @@ import type { Db } from "@myrmidon/db";
 import { and, desc, eq, isNull } from "drizzle-orm";
 import { agentApiKeys, heartbeatRuns, issues } from "@myrmidon/db";
 import { createHash } from "node:crypto";
-import { createPullRequestCiResolver } from "../services/github-pull-request-ci.js";
+import { createPullRequestCiResolver, selectIssueCiResult } from "../services/github-pull-request-ci.js";
 import {
   CONNECTION_REQUEST_TOOL_DESCRIPTION,
   CONNECTIONS_SEARCH_TOOL_DESCRIPTION,
@@ -257,7 +257,7 @@ export function runtimeConnectionIntentRoutes(db: Db) {
           result: resultContent({
             issueId,
             pullRequests: prs,
-            primaryCiResult: prs[0] ?? null,
+            primaryCiResult: selectIssueCiResult(prs),
           }),
         });
         return;
@@ -334,7 +334,7 @@ export function runtimeConnectionIntentRoutes(db: Db) {
     return res.json({
       issueId,
       pullRequests: prs,
-      primaryCiResult: prs[0] ?? null,
+      primaryCiResult: selectIssueCiResult(prs),
     });
   });
   return router;

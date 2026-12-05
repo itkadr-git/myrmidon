@@ -1,4 +1,5 @@
 import type { Db } from "@myrmidon/db";
+import { OPEN_PULL_REQUEST_WORK_PRODUCT_STATUSES } from "../myrmidon/review-stage-recovery/policy.js";
 import { and, eq, isNull } from "drizzle-orm";
 import { issueWorkProducts, issues, issueComments } from "@myrmidon/db";
 import { DEFAULT_GITHUB_TOKEN_SECRET_NAMES } from "./git-credentials.js";
@@ -82,6 +83,8 @@ export type PullRequestCiConclusion =
 export interface PullRequestCiResult {
   repository: string;
   pullNumber: number;
+  /** Other PRs remain visible but do not supply task-level CI evidence. */
+  secondary?: boolean;
   headSha: string | null;
   headRef: string | null;
   status: PullRequestCiStatus;
@@ -918,7 +921,15 @@ export interface PullRequestCiResolver {
     companyId: string,
     reference: GitHubPullRequestReference | { host?: "github.com"; owner: string; repo: string; number: number },
   ): Promise<PullRequestCiResult>;
-  resolveForIssue(companyId: string, issueId: string): Promise<PullRequestCiResult[]>;
+  resolveForIssue(
+    companyId: string,
+    issueId: string,
+    progress?: { signal: AbortSignal; onResult: (result: PullRequestCiResult) => void },
+  ): Promise<PullRequestCiResult[]>;
+}
+
+export function selectIssueCiResult(results: readonly PullRequestCiResult[]): PullRequestCiResult | null {
+  return results.find((result) => !result.secondary) ?? null;
 }
 
 const CI_CACHE_MAX_ENTRIES = 500;
@@ -1021,6 +1032,28 @@ export async function withCiResolveDeadline<T>(
     return await Promise.race([promise, timeoutPromise]);
   } finally {
     if (timer) clearTimeout(timer);
+  }
+}
+
+// Keep completed reads on timeout without starting any more GitHub reads.
+export async function resolveIssueCiWithinDeadline(
+  resolver: PullRequestCiResolver,
+  companyId: string,
+  issueId: string,
+): Promise<PullRequestCiResult[]> {
+  const completed: PullRequestCiResult[] = [];
+  const controller = new AbortController();
+  try {
+    const results = await withCiResolveDeadline<PullRequestCiResult[] | null>(
+      resolver.resolveForIssue(companyId, issueId, {
+        signal: controller.signal,
+        onResult: (result) => completed.push(result),
+      }),
+      null,
+    );
+    return results ?? completed;
+  } finally {
+    controller.abort();
   }
 }
 
@@ -1280,6 +1313,9 @@ export function createPullRequestCiResolver(
         if (cached && cached.expiresAt > Date.now()) {
           return {
             ...cached.result,
+            repository: repoKey,
+            pullNumber: reference.number,
+            headRef,
             authoritative: false,
             conclusion: "rate_limited",
             summary: `${cached.result.summary} (устарел; GitHub rate limit until ${resetStr})`,
@@ -1328,7 +1364,12 @@ export function createPullRequestCiResolver(
       const cacheIsFresh = cached && cached.expiresAt > Date.now()
         && !(source === "run-context" && cached.result.status === "completed");
       if (cacheIsFresh) {
-        return cached.result;
+        const result = cached.result;
+        // The cache is keyed by commit; multiple PRs can share that commit.
+        if (result.repository === repoKey && result.pullNumber === reference.number && result.headRef === headRef) {
+          return result;
+        }
+        return { ...result, repository: repoKey, pullNumber: reference.number, headRef };
       }
 
       const cacheEpoch = ciInvalidationEpoch;
@@ -1436,7 +1477,7 @@ export function createPullRequestCiResolver(
       return result;
     },
 
-    async resolveForIssue(companyId: string, issueId: string): Promise<PullRequestCiResult[]> {
+    async resolveForIssue(companyId, issueId, progress) {
       const references = new Map<string, GitHubPullRequestReference>();
       const addRef = (ref: GitHubPullRequestReference) => {
         const key = `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}#${ref.number}`;
@@ -1459,15 +1500,31 @@ export function createPullRequestCiResolver(
               eq(issueWorkProducts.issueId, issueId),
             ),
           )
-      ).filter((product) => {
-        if (product.type !== "pull_request") return false;
+      ).filter((product) => product.type === "pull_request");
+      const primary = products.find((product) =>
+        product.isPrimary && OPEN_PULL_REQUEST_WORK_PRODUCT_STATUSES.has(product.status));
+      const liveProducts = products.filter((product) => {
+        if (product === primary) return true;
         const status = typeof product.status === "string" ? product.status.toLowerCase() : "";
-        if (TERMINAL_PULL_REQUEST_PRODUCT_STATUSES.has(status)) return false;
+        if (status === "archived" || TERMINAL_PULL_REQUEST_PRODUCT_STATUSES.has(status)) return false;
         const metaState = (product.metadata as Record<string, unknown> | null)?.state;
         return !(typeof metaState === "string" && TERMINAL_PULL_REQUEST_PRODUCT_STATUSES.has(metaState.toLowerCase()));
       });
 
-      for (const product of products) {
+      // Use the same canonical coordinates as review admission, not incidental
+      // references in the product title or metadata.
+      let primaryRef: GitHubPullRequestReference | undefined;
+      if (primary) {
+        const meta = primary.metadata as Record<string, unknown> | null;
+        const repo = typeof meta?.repo === "string" ? meta.repo : meta?.repository;
+        primaryRef = extractGitHubPullRequestReferences([
+          primary.url || meta?.url,
+          typeof repo === "string" && typeof meta?.number === "number" ? `${repo}#${meta.number}` : null,
+        ])[0];
+        if (primaryRef) addRef(primaryRef);
+      }
+
+      for (const product of liveProducts) {
         const candidateTexts: unknown[] = [product.url, product.title];
         if (product.metadata && typeof product.metadata === "object") {
           const meta = product.metadata as Record<string, unknown>;
@@ -1561,11 +1618,13 @@ export function createPullRequestCiResolver(
       // (duplicates aside) are dropped.
       const cappedReferences = [...references.values()].slice(0, CI_RESOLVE_FOR_ISSUE_MAX_REFS);
       for (const reference of cappedReferences) {
+        if (progress?.signal.aborted) break;
+        const secondary = Boolean(primary && reference !== primaryRef);
+        let result: PullRequestCiResult;
         try {
-          const result = await this.resolveForPullRequest(companyId, reference);
-          results.push(result);
+          result = await this.resolveForPullRequest(companyId, reference);
         } catch (err) {
-          results.push({
+          result = {
             repository: `${reference.owner}/${reference.repo}`,
             pullNumber: reference.number,
             headSha: null,
@@ -1581,8 +1640,12 @@ export function createPullRequestCiResolver(
             failedRuns: 0,
             failedJobs: [],
             runs: [],
-          });
+          };
         }
+        if (progress?.signal.aborted) break;
+        const classified = secondary ? { ...result, secondary } : result;
+        results.push(classified);
+        progress?.onResult(classified);
       }
       return results;
     },
@@ -1727,6 +1790,7 @@ export function formatAuthoritativeCiOutput(
   if (!ciResults || ciResults.length === 0) return null;
   const sections: string[] = [];
   for (const ci of ciResults) {
+    if (ci.secondary) continue;
     const lines: string[] = [];
     lines.push(`PR #${ci.pullNumber} (${ci.repository}):`);
     if (ci.headSha) lines.push(`Head SHA: ${ci.headSha}`);
@@ -1756,5 +1820,5 @@ export function formatAuthoritativeCiOutput(
     }
     sections.push(lines.join("\n"));
   }
-  return sections.join("\n\n");
+  return sections.length > 0 ? sections.join("\n\n") : null;
 }

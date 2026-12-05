@@ -143,7 +143,7 @@ import type { Db } from "@myrmidon/db";
 import { withDefaultEscalationChain } from "../services/review-escalation-chain.js";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import type { WakeupOptions } from "../services/heartbeat.js";
-import { createPullRequestCiResolver, withCiResolveDeadline } from "../services/github-pull-request-ci.js";
+import { createPullRequestCiResolver, resolveIssueCiWithinDeadline, selectIssueCiResult } from "../services/github-pull-request-ci.js";
 import { createPullRequestMergeDetailsResolver } from "../services/github-pull-request-merge.js";
 import { resolveGitHubRepositoryToken } from "../services/github-external-object-provider.js";
 import { checkCommitMembership, normaliseReleasePrefix, resolveReleaseRefs, routePullRequestVerdict } from "../myrmidon/release-membership.js";
@@ -10155,12 +10155,9 @@ export function issueRoutes(
     };
     try {
       const ciResolver = createPullRequestCiResolver(db, { source: "ui-refresh" });
-      const prs = await withCiResolveDeadline(
-        ciResolver.resolveForIssue(issue.companyId, issue.id),
-        [],
-      );
+      const prs = await resolveIssueCiWithinDeadline(ciResolver, issue.companyId, issue.id);
       response.pullRequestsCi = prs;
-      response.ciResult = prs[0] ?? null;
+      response.ciResult = selectIssueCiResult(prs);
     } catch {
       // Non-blocking fallback
     }
@@ -10182,14 +10179,11 @@ export function issueRoutes(
 
     try {
       const ciResolver = createPullRequestCiResolver(db, { source: "ui-refresh" });
-      const pullRequests = await withCiResolveDeadline(
-        ciResolver.resolveForIssue(issue.companyId, issue.id),
-        [],
-      );
+      const pullRequests = await resolveIssueCiWithinDeadline(ciResolver, issue.companyId, issue.id);
       return res.json({
         issueId: issue.id,
         pullRequests,
-        primaryCiResult: pullRequests[0] ?? null,
+        primaryCiResult: selectIssueCiResult(pullRequests),
       });
     } catch (err) {
       return res.status(500).json({

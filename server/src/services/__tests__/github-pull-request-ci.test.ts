@@ -3,6 +3,7 @@ import { getTableName } from "drizzle-orm";
 import { issueWorkProducts, issues, issueComments } from "@myrmidon/db";
 import {
   fetchCommitCheckRuns,
+  formatAuthoritativeCiOutput,
   summarizeCheckRuns,
   createPullRequestCiResolver,
   withCiResolveDeadline,
@@ -1098,7 +1099,9 @@ describe("createPullRequestCiResolver", () => {
   it("resolves CI for linked deploy PR discovered via issue work products and comments", async () => {
     // Mock DB queries for resolveForIssue
     const mockWorkProducts = [
+      { type: "pull_request", status: "draft", url: "https://github.com/itkadr-git/myrmidon-deploy/pull/57", title: "Secondary" },
       {
+        type: "pull_request", status: "open", isPrimary: true,
         url: "https://github.com/itkadr-git/myrmidon/pull/2024",
         title: "PR #2024",
         metadata: {
@@ -1187,6 +1190,17 @@ describe("createPullRequestCiResolver", () => {
 
     const results = await resolver.resolveForIssue("comp-1", "issue-1");
     expect(results).toHaveLength(2);
+    expect(results[0].pullNumber).toBe(2024);
+    const read = resolver.resolveForPullRequest.bind(resolver);
+    vi.spyOn(resolver, "resolveForPullRequest").mockImplementation((companyId, ref) => {
+      if (ref.number === 2024) return Promise.reject(new Error("primary CI read failed"));
+      return read(companyId, ref);
+    });
+    const unavailable = await resolver.resolveForIssue("comp-1", "issue-1");
+    expect(unavailable[0]).toMatchObject({ pullNumber: 2024, status: "unavailable", authoritative: false });
+    expect(unavailable[1]).toMatchObject({ pullNumber: 57, conclusion: "success", secondary: true });
+    expect(formatAuthoritativeCiOutput(unavailable)).toContain("PR #2024");
+    expect(formatAuthoritativeCiOutput(unavailable)).not.toContain("PR #57");
 
     const deployCi = results.find((r) => r.repository === "itkadr-git/myrmidon-deploy");
     expect(deployCi).toBeDefined();
@@ -1979,6 +1993,33 @@ describe("createPullRequestCiResolver", () => {
     const first = await resolver.resolveForPullRequest("company-1", reference);
     const second = await resolver.resolveForPullRequest("company-1", reference);
     expect(second).toBe(first);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses cached checks without attributing another PR's identity to a shared head", async () => {
+    const mockFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({
+        total_count: 1,
+        check_runs: [{ id: 1, name: "CI result", status: "completed", conclusion: "success" }],
+      }),
+    }));
+    const resolver = createPullRequestCiResolver({ select: vi.fn() } as never, {
+      source: "ui-refresh",
+      fetch: mockFetch as never,
+      tokenProvider: async () => "token-123",
+      prResolver: async (_companyId, reference) => ({
+        headSha: "shared-head",
+        headRef: `bot/pr-${reference.number}`,
+      }),
+    });
+    const secondary = await resolver.resolveForPullRequest("company-1", { owner: "acme", repo: "app", number: 8 });
+    const primary = await resolver.resolveForPullRequest("company-1", { owner: "acme", repo: "app", number: 9 });
+
+    expect(secondary).toMatchObject({ pullNumber: 8, headRef: "bot/pr-8", conclusion: "success" });
+    expect(primary).toMatchObject({ pullNumber: 9, headRef: "bot/pr-9", conclusion: "success" });
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
