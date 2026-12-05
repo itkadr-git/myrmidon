@@ -921,7 +921,15 @@ export interface PullRequestCiResolver {
     companyId: string,
     reference: GitHubPullRequestReference | { host?: "github.com"; owner: string; repo: string; number: number },
   ): Promise<PullRequestCiResult>;
-  resolveForIssue(companyId: string, issueId: string): Promise<PullRequestCiResult[]>;
+  resolveForIssue(
+    companyId: string,
+    issueId: string,
+    progress?: { signal: AbortSignal; onResult: (result: PullRequestCiResult) => void },
+  ): Promise<PullRequestCiResult[]>;
+}
+
+export function selectIssueCiResult(results: readonly PullRequestCiResult[]): PullRequestCiResult | null {
+  return results.find((result) => !result.secondary) ?? null;
 }
 
 const CI_CACHE_MAX_ENTRIES = 500;
@@ -1024,6 +1032,28 @@ export async function withCiResolveDeadline<T>(
     return await Promise.race([promise, timeoutPromise]);
   } finally {
     if (timer) clearTimeout(timer);
+  }
+}
+
+// Keep completed reads on timeout without starting any more GitHub reads.
+export async function resolveIssueCiWithinDeadline(
+  resolver: PullRequestCiResolver,
+  companyId: string,
+  issueId: string,
+): Promise<PullRequestCiResult[]> {
+  const completed: PullRequestCiResult[] = [];
+  const controller = new AbortController();
+  try {
+    const results = await withCiResolveDeadline<PullRequestCiResult[] | null>(
+      resolver.resolveForIssue(companyId, issueId, {
+        signal: controller.signal,
+        onResult: (result) => completed.push(result),
+      }),
+      null,
+    );
+    return results ?? completed;
+  } finally {
+    controller.abort();
   }
 }
 
@@ -1283,6 +1313,9 @@ export function createPullRequestCiResolver(
         if (cached && cached.expiresAt > Date.now()) {
           return {
             ...cached.result,
+            repository: repoKey,
+            pullNumber: reference.number,
+            headRef,
             authoritative: false,
             conclusion: "rate_limited",
             summary: `${cached.result.summary} (устарел; GitHub rate limit until ${resetStr})`,
@@ -1331,7 +1364,7 @@ export function createPullRequestCiResolver(
       const cacheIsFresh = cached && cached.expiresAt > Date.now()
         && !(source === "run-context" && cached.result.status === "completed");
       if (cacheIsFresh) {
-        return cached.result;
+        return { ...cached.result, repository: repoKey, pullNumber: reference.number, headRef };
       }
 
       const cacheEpoch = ciInvalidationEpoch;
@@ -1439,7 +1472,7 @@ export function createPullRequestCiResolver(
       return result;
     },
 
-    async resolveForIssue(companyId: string, issueId: string): Promise<PullRequestCiResult[]> {
+    async resolveForIssue(companyId, issueId, progress) {
       const references = new Map<string, GitHubPullRequestReference>();
       const addRef = (ref: GitHubPullRequestReference) => {
         const key = `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}#${ref.number}`;
@@ -1475,16 +1508,15 @@ export function createPullRequestCiResolver(
 
       // Use the same canonical coordinates as review admission, not incidental
       // references in the product title or metadata.
+      let primaryRef: GitHubPullRequestReference | undefined;
       if (primary) {
         const meta = primary.metadata as Record<string, unknown> | null;
         const repo = typeof meta?.repo === "string" ? meta.repo : meta?.repository;
-        const primaryRef = extractGitHubPullRequestReferences([
+        primaryRef = extractGitHubPullRequestReferences([
           primary.url || meta?.url,
           typeof repo === "string" && typeof meta?.number === "number" ? `${repo}#${meta.number}` : null,
         ])[0];
-        // An unreadable primary must not fall through to another PR's verdict.
-        if (!primaryRef) return [];
-        addRef(primaryRef);
+        if (primaryRef) addRef(primaryRef);
       }
 
       for (const product of liveProducts) {
@@ -1580,14 +1612,14 @@ export function createPullRequestCiResolver(
       // description, comments and children; beyond the cap, older references
       // (duplicates aside) are dropped.
       const cappedReferences = [...references.values()].slice(0, CI_RESOLVE_FOR_ISSUE_MAX_REFS);
-      for (const [index, reference] of cappedReferences.entries()) {
-        const secondary = Boolean(primary && index > 0);
+      for (const reference of cappedReferences) {
+        if (progress?.signal.aborted) break;
+        const secondary = Boolean(primary && reference !== primaryRef);
+        let result: PullRequestCiResult;
         try {
-          const result = await this.resolveForPullRequest(companyId, reference);
-          results.push(secondary ? { ...result, secondary } : result);
+          result = await this.resolveForPullRequest(companyId, reference);
         } catch (err) {
-          results.push({
-            ...(secondary ? { secondary } : {}),
+          result = {
             repository: `${reference.owner}/${reference.repo}`,
             pullNumber: reference.number,
             headSha: null,
@@ -1603,8 +1635,12 @@ export function createPullRequestCiResolver(
             failedRuns: 0,
             failedJobs: [],
             runs: [],
-          });
+          };
         }
+        if (progress?.signal.aborted) break;
+        const classified = secondary ? { ...result, secondary } : result;
+        results.push(classified);
+        progress?.onResult(classified);
       }
       return results;
     },

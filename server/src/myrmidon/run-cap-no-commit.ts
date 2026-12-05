@@ -181,7 +181,7 @@ export function extractRunHeadSha(run: typeof heartbeatRuns.$inferSelect): strin
     // 3. Fallback to wake payload pullRequestsCi
     const wake = contextSnapshot.paperclipWake as Record<string, any> | null;
     if (wake && Array.isArray(wake.pullRequestsCi) && wake.pullRequestsCi.length > 0) {
-      const sha = wake.pullRequestsCi[0]?.headSha;
+      const sha = wake.pullRequestsCi.find((ci) => ci && !ci.secondary)?.headSha;
       if (typeof sha === "string" && sha.trim()) {
         return sha.trim();
       }

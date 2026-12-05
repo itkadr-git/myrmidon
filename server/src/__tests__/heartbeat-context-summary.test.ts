@@ -760,6 +760,15 @@ describe("developer reviewer isolated input", () => {
     });
   });
 
+  it("does not route reviewer input to a secondary when primary CI is missing", () => {
+    expect(selectReviewerPullRequestRef({
+      pullRequestsCi: [
+        { repository: "itkadr-git/myrmidon", pullNumber: 3320, headSha: "secondary-sha", headRef: "secondary", secondary: true },
+      ],
+      workProductMetadata: [{ repo: "itkadr-git/myrmidon", number: 3320 }],
+    })).toBeNull();
+  });
+
   it("falls back to the work product alone and returns null when the board holds no PR", () => {
     expect(
       selectReviewerPullRequestRef({

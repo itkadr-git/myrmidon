@@ -18,7 +18,7 @@ vi.mock("../services/github-pull-request-ci.js", async (importOriginal) => {
         tokenProvider: async () => "test-token",
         fetch: async () => Response.json({
           total_count: 1,
-          check_runs: [{ id: 1, name: "CI result", status: "completed", conclusion: "success" }],
+          check_runs: [{ id: 1, name: "CI result", status: "completed", conclusion: "success", html_url: "https://github.com/test-org/heartbeat-ci/actions/runs/1" }],
         }),
       }),
   };
@@ -352,6 +352,11 @@ describe.sequential("issue goal context routes", () => {
     expect(res.status).toBe(200);
     expect(res.body.ciResult).toBeNull();
     expect(res.body.pullRequestsCi).toMatchObject([{ pullNumber: 3320, conclusion: "success", secondary: true }]);
+
+    const aggregate = await request(createApp()).get(`/api/issues/${legacyProjectLinkedIssue.id}/ci-status`);
+    expect(aggregate.status).toBe(200);
+    expect(aggregate.body.primaryCiResult).toBeNull();
+    expect(aggregate.body.pullRequests).toMatchObject([{ pullNumber: 3320, conclusion: "success", secondary: true }]);
   });
 
   it("surfaces the project goal from GET /issues/:id when the issue has no direct goal", async () => {

@@ -16,6 +16,7 @@ import {
   REVIEW_CI_WAIT_MONITOR_SERVICE_NAME,
   REVIEW_CI_WAIT_RECOVERY_INSTRUCTION,
   REVIEW_ADMISSION_KEY_PREFIX,
+  OPEN_PULL_REQUEST_WORK_PRODUCT_STATUSES,
   decideReviewCiWaitTick,
   reviewAdmissionDedupKey,
 } from "../myrmidon/review-stage-recovery/policy.js";
@@ -236,6 +237,8 @@ import { clearChatHoldsOnOwnerMessage } from "../myrmidon/chat-holds/clear-on-me
 import { cancelWaitingRunDoomedByHold, carryRetryBudgetToSuccessor } from "../myrmidon/settled-holds/cancel-waiting-run.js";
 import {
   createPullRequestCiResolver,
+  resolveIssueCiWithinDeadline,
+  selectIssueCiResult,
   withCiResolveDeadline,
   resolveCiFailureTails,
   type PullRequestCiResult,
@@ -8762,11 +8765,8 @@ export async function buildPaperclipWakePayload(input: {
   if (issueId) {
     try {
       const ciResolver = createPullRequestCiResolver(input.db, { source: "run-context" });
-      pullRequestsCi = await withCiResolveDeadline(
-        ciResolver.resolveForIssue(input.companyId, issueId),
-        [],
-      );
-      ciResult = pullRequestsCi[0] ?? null;
+      pullRequestsCi = await resolveIssueCiWithinDeadline(ciResolver, input.companyId, issueId);
+      ciResult = selectIssueCiResult(pullRequestsCi);
 
       const isCiCompletedWake = input.contextSnapshot.wakeReason === "ci_completed";
       const isRedCi = ciResult && (ciResult.conclusion === "failure" || ciResult.conclusion === "timed_out");
@@ -9038,7 +9038,7 @@ export function buildReviewerInputFromTaskData(input: {
  */
 export function selectReviewerPullRequestRef(input: {
   pullRequestsCi: ReadonlyArray<
-    Pick<PullRequestCiResult, "repository" | "pullNumber" | "headSha" | "headRef">
+    Pick<PullRequestCiResult, "repository" | "pullNumber" | "headSha" | "headRef" | "secondary">
   >;
   workProductMetadata: ReadonlyArray<unknown>;
 }): ReviewerPullRequestRef | null {
@@ -9052,7 +9052,7 @@ export function selectReviewerPullRequestRef(input: {
     ) ?? null;
 
   const ci = input.pullRequestsCi.find(
-    (candidate) => Boolean(candidate.repository) && candidate.pullNumber > 0,
+    (candidate) => !candidate.secondary && Boolean(candidate.repository) && candidate.pullNumber > 0,
   );
   if (ci) {
     const metadata = metadataFor(ci.repository, ci.pullNumber);
@@ -9064,6 +9064,8 @@ export function selectReviewerPullRequestRef(input: {
       headSha: ci.headSha ?? null,
     };
   }
+  // Secondary-only CI means an active primary exists but could not be resolved.
+  if (input.pullRequestsCi.some((candidate) => candidate.secondary)) return null;
   // No CI record (for example the CI lookup was denied): the work product alone
   // still names the pull request.
   for (const metadata of metadataRecords) {
@@ -9099,7 +9101,11 @@ async function resolveReviewerInput(input: {
   pullRequestsCi: ReadonlyArray<PullRequestCiResult>;
 }): Promise<ReviewerInputFixture | null> {
   const workProducts = await input.db
-    .select({ metadata: issueWorkProducts.metadata })
+    .select({
+      metadata: issueWorkProducts.metadata,
+      isPrimary: issueWorkProducts.isPrimary,
+      status: issueWorkProducts.status,
+    })
     .from(issueWorkProducts)
     .where(
       and(
@@ -9109,9 +9115,11 @@ async function resolveReviewerInput(input: {
         eq(issueWorkProducts.provider, "github"),
       ),
     );
+  const primary = workProducts.find((row) =>
+    row.isPrimary && OPEN_PULL_REQUEST_WORK_PRODUCT_STATUSES.has(row.status));
   const pullRequest = selectReviewerPullRequestRef({
     pullRequestsCi: input.pullRequestsCi,
-    workProductMetadata: workProducts.map((row) => row.metadata),
+    workProductMetadata: primary ? [primary.metadata] : workProducts.map((row) => row.metadata),
   });
   if (!pullRequest) return null;
   return buildReviewerInputFromTaskData({ issue: input.issue, pullRequest });
@@ -9701,7 +9709,7 @@ export function buildPaperclipTaskMarkdown(input: {
       lines.push("", "Pull Request CI Status (board-verified on exact head SHA):");
       for (const ci of prsCi) {
         lines.push(
-          `- Repository: ${ci.repository} (PR #${ci.pullNumber})`,
+          `- Repository: ${ci.repository} (PR #${ci.pullNumber})${ci.secondary ? " — secondary, not the issue CI verdict" : ""}`,
           `  - Head SHA: ${ci.headSha ?? "unknown"}`,
           `  - CI Result: ${ci.conclusion.toUpperCase()} (${ci.summary})`,
           `  - Authoritative: ${ci.authoritative ? "true" : "false"}`,
@@ -27417,10 +27425,7 @@ export function heartbeatService(
       if (isolatedReviewerRun && issueRef) {
         try {
           const ciResolver = createPullRequestCiResolver(db, { source: "run-context" });
-          reviewerLiveCi = await withCiResolveDeadline(
-            ciResolver.resolveForIssue(agent.companyId, issueRef.id),
-            [],
-          );
+          reviewerLiveCi = await resolveIssueCiWithinDeadline(ciResolver, agent.companyId, issueRef.id);
         } catch {
           reviewerLiveCi = null;
         }
