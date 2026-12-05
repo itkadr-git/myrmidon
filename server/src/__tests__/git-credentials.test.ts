@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -225,6 +225,29 @@ describe("buildGitAuthInvocation", () => {
 });
 
 describe("credential helper execution (real git, no network)", () => {
+  it("keeps both default identities for a regular credential invocation", async () => {
+    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "myrmidon-git-ident-"));
+    try {
+      const invocation = buildGitAuthInvocation({
+        token: "synthetic-test-credential",
+        source: "managed_connection",
+        secretName: null,
+        githubIdentity: { userId: "12345", login: "synthetic-default" },
+      });
+      for (const key of ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"]) {
+        const output = execFileSync("git", ["--no-pager", "var", key], {
+          cwd,
+          env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", ...invocation.env },
+          encoding: "utf8",
+        });
+        expect(output.trim().replace(/ \d+ [+-]\d{4}$/, ""))
+          .toBe("synthetic-default <12345+synthetic-default@users.noreply.github.com>");
+      }
+    } finally {
+      await fs.rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   async function runCredentialFill(description: string) {
     const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-git-cred-fill-"));
     try {

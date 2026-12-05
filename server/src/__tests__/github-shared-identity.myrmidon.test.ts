@@ -550,12 +550,18 @@ const support = await getEmbeddedPostgresTestSupport();
     const input = await seed();
     const repository = "owner-a/repo-a";
     const otherRepository = "owner-a/repo-b";
+    const otherAgentId = randomUUID();
+    const otherRunId = randomUUID();
+    await db.insert(agents).values({ id: otherAgentId, companyId: input.companyId, name: "Agent B", role: "engineer", adapterType: "codex_local" });
+    await db.insert(heartbeatRuns).values({ id: otherRunId, companyId: input.companyId, agentId: otherAgentId,
+      status: "running", contextSnapshot: { issueId: input.issueId } });
+    await initializeRunIdentity(db, { companyId: input.companyId, runId: otherRunId, responsibleUserId: "user-a", cause: "instruction" });
     const secretId = await registerApp(input, { appId: "101", key: KEY_A, installationId: "5001", tokenPrefix: "tok-a", repos: [repository, otherRepository] });
     const { companyId, agentId } = input;
     const profile = { companyId, agentId, repository, name: "Synthetic Committer", email: "commit@example.invalid" };
     const app = source === "app" ? [entry(secretId)] : [];
     if (source === "pat") vaultState.values.set(secretId, "synthetic-pat");
-    const pat = { id: randomUUID(), name: "Scoped PAT", tokenSecretId: secretId, agentIds: [agentId], allowedRepos: [repository, otherRepository] };
+    const pat = { id: randomUUID(), name: "Scoped PAT", tokenSecretId: secretId, agentIds: [agentId, otherAgentId], allowedRepos: [repository, otherRepository] };
     await writeGitHubSharedIdentitySettings(db, companyId, rules(app, { pats: source === "pat" ? [pat] : [] }));
 
     const query = { ...input, repository };
@@ -572,8 +578,10 @@ const support = await getEmbeddedPostgresTestSupport();
     route.use(errorHandler);
     const exec = promisify(execFile);
     const defaultAttribution = ["Agent A", "agent-a@agents.myrmidon.invalid", "Agent A", "agent-a@agents.myrmidon.invalid"];
-    async function checkout(name: string, repo: string) {
-      const cwd = join(runRoot, name);
+    const otherAttribution = ["Agent B", "agent-b@agents.myrmidon.invalid", "Agent B", "agent-b@agents.myrmidon.invalid"];
+    async function checkout(name: string, repo: string, runId = input.runId, boundAgent = agentId) {
+      const directory = join(root, runId);
+      const cwd = join(directory, name);
       await mkdir(cwd, { mode: 0o700 });
       const git = async (...args: string[]) => (await exec("/usr/bin/git", args, {
         cwd, env: { PATH: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
@@ -581,12 +589,12 @@ const support = await getEmbeddedPostgresTestSupport();
       await git("init", "--quiet", "--template=", "--shared=0600");
       await git("config", "remote.origin.url", `https://github.com/${repo}.git`);
       const tree = await git("write-tree");
-      const commit = async () => {
-        await writeFile(join(runRoot, "binding.json"), JSON.stringify({
-          companyId, agentId, runId: input.runId, repository: repo, checkout: name,
+      const commit = async (extra: Record<string, unknown> = {}) => {
+        await writeFile(join(directory, "binding.json"), JSON.stringify({
+          companyId, agentId: boundAgent, runId, repository: repo, checkout: name,
         }), { mode: 0o600 });
-        return request(route).post(`/api/companies/${companyId}/runs/${input.runId}/scoped-git-commits`)
-          .send({ operation: "commit-tree", tree, message: "synthetic commit" });
+        return request(route).post(`/api/companies/${companyId}/runs/${runId}/scoped-git-commits`)
+          .send({ operation: "commit-tree", tree, message: "synthetic commit", ...extra });
       };
       return {
         commit,
@@ -601,18 +609,27 @@ const support = await getEmbeddedPostgresTestSupport();
     }
     try {
       await mkdir(runRoot, { mode: 0o700 });
+      await mkdir(join(root, otherRunId), { mode: 0o700 });
       vi.stubEnv("MYRMIDON_GIT_COMMIT_PROFILES", undefined);
       const allowed = await checkout("allowed", repository);
       const other = await checkout("other", otherRepository);
+      const differentAgent = await checkout("allowed", repository, otherRunId, otherAgentId);
       const denied = await checkout("denied", "other-owner/private");
+      const rejectedInput = await allowed.commit({ env: { MYRMIDON_GIT_COMMIT_PROFILES: JSON.stringify([profile]) } });
+      expect(rejectedInput.status).toBe(422);
+      expect(rejectedInput.body).toEqual({ error: "Unsupported Git operation" });
       expect(await allowed.attribution()).toEqual(defaultAttribution);
       vi.stubEnv("MYRMIDON_GIT_COMMIT_PROFILES", JSON.stringify([profile]));
-      expect(await allowed.attribution()).toEqual([profile.name, profile.email, profile.name, profile.email]);
+      const scopedAttribution = [profile.name, profile.email, profile.name, profile.email];
+      expect(await Promise.all([allowed.attribution(), differentAgent.attribution()]))
+        .toEqual([scopedAttribution, otherAttribution]);
       const result = await resolveGitHubOperationCredentials(db, query);
       expect(result).toMatchObject({ status: "available", source, env: { GIT_AUTHOR_NAME: "Agent A" } });
       expect(JSON.stringify(result)).not.toContain(profile.email);
       expect(await other.attribution()).toEqual(defaultAttribution);
-      expect((await denied.commit()).status).toBe(403);
+      const deniedResponse = await denied.commit();
+      expect(deniedResponse.status).toBe(403);
+      expect(deniedResponse.body).toEqual({ error: "Git repository access denied" });
       const stored = JSON.stringify(await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, input.runId)));
       expect(stored).not.toContain(profile.email);
 
