@@ -371,6 +371,7 @@ import { createRequestPromiseMemo } from "../lib/request-promise-memo.js";
 import {
   assertBoard,
   assertCompanyAccess,
+  assertCompanyAdmin,
   getAccessibleResource,
   getActorInfo,
 } from "./authz.js";
@@ -20079,6 +20080,48 @@ export function issueRoutes(
     });
 
     res.json(released);
+  });
+
+  router.post("/issues/:id/admin/clear-cancelled-responsible-user", async (req, res) => {
+    if (req.actor.type !== "board" || !req.actor.userId ||
+        (req.actor.source !== "session" && req.actor.source !== "cloud_tenant")) {
+      throw forbidden("Authenticated board session required");
+    }
+    const existing = await getAccessibleResource(
+      req, res, svc.getById(req.params.id as string), "Issue not found",
+    );
+    if (!existing) return;
+    assertCompanyAdmin(req, existing.companyId);
+    if (!(await assertIssueReadAllowed(req, res, existing))) return;
+
+    const actor = getActorInfo(req);
+    const publications: ActivityPublication[] = [];
+    const changed = await db.transaction(async (tx) => {
+      const locked = await svc.getByIdForUpdate(existing.id, tx);
+      if (!locked || locked.companyId !== existing.companyId) throw notFound("Issue not found");
+      if (locked.status !== "cancelled" || locked.assigneeAgentId !== null ||
+          locked.assigneeUserId !== null || locked.responsibleAgentId !== null) {
+        throw conflict("Issue must be cancelled with no assignee or responsible agent");
+      }
+      if (locked.responsibleUserId === null) return false;
+
+      // Do not run generic update side effects; commit the repair and its audit together.
+      await tx.update(issueRows).set({ responsibleUserId: null, updatedAt: new Date() })
+        .where(eq(issueRows.id, locked.id));
+      await logActivity(tx as unknown as Db, {
+        companyId: locked.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        runId: actor.runId,
+        action: "issue.cancelled_responsible_user_cleared",
+        entityType: "issue",
+        entityId: locked.id,
+        details: { changes: { responsibleUserId: { from: locked.responsibleUserId, to: null } } },
+      }, publications);
+      return true;
+    });
+    for (const publication of publications) publishActivity(publication);
+    res.json({ changed });
   });
 
   router.post("/issues/:id/admin/force-release", async (req, res) => {

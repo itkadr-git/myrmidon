@@ -1259,6 +1259,7 @@ type OpenApiAuthLevel =
   | "runtime_tools"
   | "authenticated"
   | "board"
+  | "company_admin_session"
   | "instance_admin";
 
 const BOARD_SESSION_AUTH_SCHEME = "BoardSessionAuth";
@@ -1649,6 +1650,9 @@ function resolveOperationAuthLevel(
   if (key === "GET /api/service/issues/{id}/acceptance-scenarios") return "acceptance_service";
   if (key === "POST /api/mcp/project-tools") return "agent_run";
   if (RUNTIME_TOOLS_OPERATIONS.has(key)) return "runtime_tools";
+  if (key === "POST /api/issues/{id}/admin/clear-cancelled-responsible-user") {
+    return "company_admin_session";
+  }
   if (INSTANCE_ADMIN_OPERATIONS.has(key)) return "instance_admin";
   if (
     isBoardOnlyOperation(method, path) ||
@@ -1730,6 +1734,8 @@ function applyDocumentFixups(document: any): any {
         operation.security = RUNTIME_TOOLS_SECURITY;
       } else if (authLevel === "authenticated") {
         operation.security = AUTHENTICATED_SECURITY;
+      } else if (authLevel === "company_admin_session") {
+        operation.security = [securityRequirement(BOARD_SESSION_AUTH_SCHEME)];
       } else {
         operation.security = BOARD_SECURITY;
       }
@@ -1737,6 +1743,8 @@ function applyDocumentFixups(document: any): any {
       operation["x-paperclip-authorization"] =
         authLevel === "instance_admin"
           ? { actor: "board", instanceAdmin: true }
+          : authLevel === "company_admin_session"
+            ? { actor: "board", sessionRequired: true, companyAdmin: true }
           : authLevel === "acceptance_service"
             ? { actor: "acceptance_service", mutualTls: true }
             : authLevel === "board"
@@ -8074,6 +8082,25 @@ registry.registerPath({
   summary: "Force-release an issue (admin)",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/admin/clear-cancelled-responsible-user",
+  tags: ["issues"],
+  summary: "Clear the residual responsible user on a cancelled issue",
+  description:
+    "Requires a signed-in board user with access to the issue and company owner/admin or instance admin authority. " +
+    "The issue must already be cancelled, with no agent or user assignee and no responsible agent. " +
+    "Only a change to the responsible user writes an audit entry. The operation does not wake agents.",
+  request: { params: z.object({ id: z.string().describe("Issue UUID or identifier") }) },
+  responses: {
+    200: r.ok(z.object({ changed: z.boolean() })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+  },
 });
 
 registry.registerPath({

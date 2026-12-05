@@ -371,6 +371,21 @@ describe("openapi routes", () => {
     ]);
   });
 
+  it("documents cancelled responsible-user cleanup as a session-only admin operation", () => {
+    const { spec } = loadSpecRoutes();
+    const repair = spec.paths["/api/issues/{id}/admin/clear-cancelled-responsible-user"].post;
+    expect(repair.security).toEqual([{ BoardSessionAuth: [] }]);
+    expect(repair["x-paperclip-authorization"]).toEqual({
+      actor: "board", sessionRequired: true, companyAdmin: true,
+    });
+    expect(repair.requestBody).toBeUndefined();
+    expect(repair.responses["200"].content["application/json"].schema).toMatchObject({
+      properties: { changed: { type: "boolean" } },
+      required: ["changed"],
+    });
+    expect(repair.responses["409"]).toBeDefined();
+  });
+
   it("documents exact failed-run selection and durable accepted retry responses", async () => {
     const res = await request(createApp()).get("/api/openapi.json");
     const wake = res.body.paths["/api/agents/{id}/wakeup"].post;
