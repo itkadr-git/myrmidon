@@ -71,7 +71,7 @@ repository of each operation**, so the two never mix.
     repository belongs to one App.
 - **Precedence.** A dedicated (per-agent) OAuth grant, and the run's own
   personal grant, win over an App.
-- **Attribution.** Only the authentication is shared. Author and committer
+- **Default attribution.** Only the authentication is shared. Author and committer
   are the agent: its name and `<agent-slug>@<domain>`, the domain being the
   "Commit email domain" (empty: the reserved placeholder
   `agents.myrmidon.invalid`).
@@ -82,6 +82,16 @@ repository of each operation**, so the two never mix.
   token expiry). Failures: `myrmidon.github_app.denied`. The key, the JWT and
   the token are never logged or persisted; GitHub errors are reduced to the
   HTTP status.
+
+## Optional scoped commit-tree attribution
+
+The board service operator can configure `MYRMIDON_GIT_COMMIT_PROFILES` as a JSON array with `companyId` and `agentId` UUIDs, a literal GitHub `repository` (`owner/repo`), and `name` and `email`. One exact company, agent and repository match supplies the same name and email for both author and committer. Unset, invalid or duplicate matching profiles use the default attribution; the broker's identity is used when available, otherwise the checkout default. The profile grants no access and does not select credentials.
+
+This applies only to the server's isolated `commit-tree` operation in a service-owned checkout. An instance-admin session uses a trusted run binding; the request cannot select the agent, repository or checkout. The launcher checks the binding and broker authorization first; only an authorized shared PAT or App qualifies, and overlapping grants fail closed. It returns a commit object ID without updating refs, fetching or pushing. Profile fields do not enter the runtime credential response or credential cache, although the commit object records them.
+
+This is separate from the release PAT `pats[].commitIdentityOverrides` below: that setting belongs to an existing PAT grant and affects managed commits when that grant is selected; the server profile also supports App authorization but only for isolated `commit-tree`. Neither mechanism grants access. A release tag or this documentation does not deploy or enable either feature.
+
+For verification, use only synthetic PAT and App fixtures and temporary repositories. Inspect both author and committer names and emails in the resulting Git objects; check defaults for an unset or mismatched profile and confirm denied or overlapping grants create no commit. Check runtime responses and audit evidence for profile and credential leakage without printing secrets. On a disposable test instance, unset the variable or set `[]`, restart the board service, leave ACLs unchanged, and repeat the default and denial checks. See the [operator guide and complete QA checklist](https://github.com/itkadr-git/myrmidon/blob/main/docs/myrmidon/guides/github-shared-identity.md#optional-scoped-commit-attribution).
 
 ## Repository-scoped PAT commit identity
 
