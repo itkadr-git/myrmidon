@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
 import { createScopedGitLauncher } from "../services/scoped-git-launcher.js";
 
-const atCommitTreeLaunch = vi.hoisted(() => vi.fn<() => void>());
+const atCommitTreeLaunch = vi.hoisted(() => vi.fn<(options: ExecFileOptions) => void>());
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   const { promisify } = await import("node:util");
@@ -18,7 +18,7 @@ vi.mock("node:child_process", async (importOriginal) => {
       [promisify.custom]: (file: string, args: string[], options: ExecFileOptions) => {
         const child = exec(file, args, options);
         // Sample at the spawn boundary before the launcher can restore shared env.
-        if (args.includes("commit-tree")) atCommitTreeLaunch();
+        if (args.includes("commit-tree")) atCommitTreeLaunch(options);
         return child;
       },
     }),
@@ -111,7 +111,18 @@ describe("server-side scoped Git launcher", () => {
     const neighborPresence = vi.fn(() => JSON.parse(execFileSync(process.execPath, ["-e", `
       process.stdout.write(JSON.stringify(process.argv.slice(1).map((key) => Object.hasOwn(process.env, key))));
     `, ...identityKeys], { encoding: "utf8" })));
-    atCommitTreeLaunch.mockImplementation(neighborPresence);
+    const observed = vi.fn((options: ExecFileOptions) => {
+      const actual = ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"].map((key) =>
+        execFileSync("/usr/bin/git", ["--git-dir=.git", "--work-tree=.", "--no-pager", "var", key], {
+          cwd: options.cwd, env: options.env, encoding: "utf8",
+        }).trim().replace(/ \d+ [+-]\d{4}$/, ""));
+      return {
+        actual,
+        carriesCredential: ["GH_TOKEN", "GITHUB_TOKEN", "GIT_CONFIG_COUNT"].some((key) => Object.hasOwn(options.env ?? {}, key)),
+        neighbor: neighborPresence(),
+      };
+    });
+    atCommitTreeLaunch.mockImplementation(observed);
     const result = await launch(binding(), request());
 
     expect(resolveCredentials).toHaveBeenCalledExactlyOnceWith(db, scope);
@@ -120,8 +131,12 @@ describe("server-side scoped Git launcher", () => {
     });
     expect(result).toEqual({ commitSha: expect.stringMatching(/^[0-9a-f]{40,64}$/) });
     expect(attribution(result.commitSha)).toEqual(Object.values(identity));
-    expect(neighborPresence).toHaveBeenCalledTimes(1);
-    expect(neighborPresence).toHaveReturnedWith(identityKeys.map(() => false));
+    expect(observed).toHaveBeenCalledTimes(1);
+    expect(observed).toHaveReturnedWith({
+      actual: ["Synthetic Author <author@example.invalid>", "Synthetic Committer <committer@example.invalid>"],
+      carriesCredential: false,
+      neighbor: identityKeys.map(() => false),
+    });
     for (const program of [...hooks, "signer"]) {
       expect(existsSync(join(root, `${program}.ran`)), program).toBe(false);
     }

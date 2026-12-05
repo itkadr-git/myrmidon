@@ -124,6 +124,37 @@ must keep the profile out even when the caller claims Git purpose. The isolated
 launcher suite separately checks neighboring process and hook/signer isolation.
 Do not print environments, broker responses, or tokens in verification evidence.
 
+### QA checklist for scoped attribution
+
+1. Use only the temporary repositories and synthetic PAT/App fixtures in CI.
+   The allow case needs an instance-admin session, a service-owned checkout
+   bound to the run, one matching shared ACL entry, and an exact server-side
+   profile for the company, agent, and repository. Do not fetch or push.
+2. In `scoped-git-launcher.myrmidon.test.ts`, verify the spawn-boundary probes
+   `git var GIT_AUTHOR_IDENT` and `git var GIT_COMMITTER_IDENT` separately.
+   After removing the timestamp and timezone, expect `Synthetic Author
+   <author@example.invalid>` and `Synthetic Committer <committer@example.invalid>`.
+   The probes are test-only: the operator route permits `commit-tree`, not
+   arbitrary Git commands. The broker-to-route fixture verifies the recorded
+   author and committer are both `Synthetic Committer <commit@example.invalid>`.
+3. Check that the concurrent request for another authorized agent and the next
+   request for another authorized repository retain their exact defaults. Verify
+   the regular credential invocation with both `git var` checks in
+   `git-credentials.test.ts`. With no profile, the original pair must also use
+   its default. A denied ACL must return 403; a request-supplied profile must
+   return 422 and must not change attribution on the next valid request.
+4. Stop if either identity differs, a negative control receives scoped
+   attribution, a denied request creates a commit, or any secret reaches a
+   child process, response, or log outside its authorized boundary. Report the
+   SHA, CI run, failing check, and status only; do not attach raw output that
+   may contain tokens or environment values. A skipped integration case is not
+   evidence of a pass.
+5. To roll back the profile in a disposable test instance, unset
+   `MYRMIDON_GIT_COMMIT_PROFILES` (or set it to `[]`) and restart that instance.
+   Leave ACLs unchanged. Repeat both identity checks without a profile and
+   confirm the ACL denial still works. Existing commit objects are not rewritten;
+   discard the temporary repositories after the check.
+
 ## The vendor cloud connector is off
 
 `MYRMIDON_GITHUB_VENDOR_CONNECTOR` (default unset = **off**): while off, new
