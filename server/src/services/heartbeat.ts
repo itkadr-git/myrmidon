@@ -8772,8 +8772,12 @@ export async function buildPaperclipWakePayload(input: {
       ciResult = selectIssueCiResult(pullRequestsCi);
 
       const isCiCompletedWake = input.contextSnapshot.wakeReason === "ci_completed";
-      const isRedCi = ciResult && (ciResult.conclusion === "failure" || ciResult.conclusion === "timed_out");
-      if (isCiCompletedWake && isRedCi && ciResult.failedJobs && ciResult.failedJobs.length > 0) {
+      if (
+        isCiCompletedWake &&
+        ciResult &&
+        (ciResult.conclusion === "failure" || ciResult.conclusion === "timed_out") &&
+        ciResult.failedJobs.length > 0
+      ) {
         const repoStr = ciResult.repository;
         const [owner, repo] = repoStr ? repoStr.split("/") : [];
         if (owner && repo) {

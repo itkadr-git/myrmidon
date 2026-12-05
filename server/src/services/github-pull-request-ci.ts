@@ -1364,7 +1364,12 @@ export function createPullRequestCiResolver(
       const cacheIsFresh = cached && cached.expiresAt > Date.now()
         && !(source === "run-context" && cached.result.status === "completed");
       if (cacheIsFresh) {
-        return { ...cached.result, repository: repoKey, pullNumber: reference.number, headRef };
+        const result = cached.result;
+        // The cache is keyed by commit; multiple PRs can share that commit.
+        if (result.repository === repoKey && result.pullNumber === reference.number && result.headRef === headRef) {
+          return result;
+        }
+        return { ...result, repository: repoKey, pullNumber: reference.number, headRef };
       }
 
       const cacheEpoch = ciInvalidationEpoch;

@@ -1996,6 +1996,33 @@ describe("createPullRequestCiResolver", () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
+  it("reuses cached checks without attributing another PR's identity to a shared head", async () => {
+    const mockFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({
+        total_count: 1,
+        check_runs: [{ id: 1, name: "CI result", status: "completed", conclusion: "success" }],
+      }),
+    }));
+    const resolver = createPullRequestCiResolver({ select: vi.fn() } as never, {
+      source: "ui-refresh",
+      fetch: mockFetch as never,
+      tokenProvider: async () => "token-123",
+      prResolver: async (_companyId, reference) => ({
+        headSha: "shared-head",
+        headRef: `bot/pr-${reference.number}`,
+      }),
+    });
+    const secondary = await resolver.resolveForPullRequest("company-1", { owner: "acme", repo: "app", number: 8 });
+    const primary = await resolver.resolveForPullRequest("company-1", { owner: "acme", repo: "app", number: 9 });
+
+    expect(secondary).toMatchObject({ pullNumber: 8, headRef: "bot/pr-8", conclusion: "success" });
+    expect(primary).toMatchObject({ pullNumber: 9, headRef: "bot/pr-9", conclusion: "success" });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   it("refreshes a completed run-context result to observe a newer rerun", async () => {
     const mockDb = { select: vi.fn() };
     let conclusion = "failure";
