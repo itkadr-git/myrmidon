@@ -1,5 +1,6 @@
 import { getAgentWorkEligibility, isAgentInvokable, type IssueReviewPolicy } from "@myrmidon/shared";
 import { isBlockerOpen } from "../../myrmidon/blocker-resolved.js";
+import { parseIssueExecutionState, pendingReviewEscalationTarget } from "../issue-execution-policy.js";
 import { buildIssueGraphLivenessIncidentKey } from "./origins.js";
 
 export const UNASSIGNED_BLOCKED_ISSUE_ATTENTION_THRESHOLD_MS = 30 * 60 * 1000;
@@ -271,9 +272,7 @@ export function classifyIssueReviewPaths(
     });
   }
 
-  const participant = issue.executionState?.status === "pending"
-    ? issue.executionState.currentParticipant
-    : null;
+  const participant = readPendingReviewParticipant(issue.executionState);
   const participantAgentId = readPrincipalAgentId(participant);
   if (participantAgentId) {
     const participantAgent = agentsById.get(participantAgentId);
@@ -356,6 +355,11 @@ export function classifyIssueReviewPaths(
   appendWaitingPaths(input.openRecoveryIssues ?? [], "recovery");
 
   return paths;
+}
+
+function readPendingReviewParticipant(state: IssueLivenessIssueInput["executionState"]): unknown {
+  if (state?.status !== "pending") return null;
+  return pendingReviewEscalationTarget(parseIssueExecutionState(state)) ?? state.currentParticipant;
 }
 
 function readPrincipalAgentId(principal: unknown): string | null {
@@ -628,9 +632,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
     });
 
     const hasPendingExecutionState = reviewIssue.executionState?.status === "pending";
-    const participant = hasPendingExecutionState
-      ? reviewIssue.executionState?.currentParticipant
-      : null;
+    const participant = readPendingReviewParticipant(reviewIssue.executionState);
     const participantAgentId = readPrincipalAgentId(participant);
     if (participantAgentId) {
       const participantAgent = agentsById.get(participantAgentId);

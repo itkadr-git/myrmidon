@@ -4,7 +4,7 @@
 
 import { randomUUID } from "node:crypto";
 import { SWARM_QUEUE_ELIGIBILITY_METADATA_KEY, type IssueExecutionPolicy } from "@myrmidon/shared";
-import { applyIssueExecutionPolicyTransition } from "../../services/issue-execution-policy.js";
+import { applyIssueExecutionPolicyTransition, parseIssueExecutionState, pendingReviewEscalationTarget } from "../../services/issue-execution-policy.js";
 
 export interface RoutingIssue {
   id: string;
@@ -92,7 +92,7 @@ export function readPendingAgentReview(issue: RoutingIssue): PendingAgentReview 
   if (issue.status !== "in_review") return null;
   const state = asRecord(issue.executionState);
   if (!state || state.status !== "pending" || state.currentStageType !== "review") return null;
-  const participant = asRecord(state.currentParticipant);
+  const participant = asRecord(pendingReviewEscalationTarget(parseIssueExecutionState(state)) ?? state.currentParticipant);
   if (!participant || participant.type !== "agent" || typeof participant.agentId !== "string") return null;
   if (typeof state.currentStageId !== "string") return null;
   const returnAssignee = asRecord(state.returnAssignee);
@@ -460,6 +460,8 @@ export function buildReviewRoutingReassignPatch(input: {
   const pending = readPendingAgentReview(input.issue);
   const state = asRecord(input.issue.executionState);
   if (!pending || !state) return null;
+  // The escalation chain, not the ordinary reviewer rotation, owns this hold.
+  if (pendingReviewEscalationTarget(parseIssueExecutionState(state))) return null;
   const policy = asRecord(input.issue.executionPolicy);
   if (!policy) return null;
   const participant = { id: randomUUID(), type: "agent", agentId: input.newReviewerAgentId, userId: null };
