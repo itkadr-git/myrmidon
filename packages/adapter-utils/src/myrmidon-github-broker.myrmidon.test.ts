@@ -12,7 +12,29 @@ import {
   GITHUB_BROKER_REQUEST_TIMEOUT_MS,
   GITHUB_BROKER_TOTAL_TIMEOUT_MS,
   githubBrokerCandidatesLauncherSource,
+  githubBrokerRepositoryLauncherSource,
 } from "./myrmidon-github-broker.js";
+
+it("selects the gh api repository from the positional endpoint, not the input file", () => {
+  const targetRepository = vm.runInNewContext(
+    `${githubBrokerRepositoryLauncherSource()}\npaperclipTargetRepository`,
+  ) as (program: string, args: string[], env: Record<string, string>, originalPath: string[]) => string | null;
+  const resolve = (...args: string[]) => targetRepository("gh", ["api", ...args], {}, []);
+  const endpoint = "repos/example/widgets/issues";
+  const otherEndpoint = "repos/example/gadgets/issues";
+  const input = "repos/fixtures/payloads/body.json";
+
+  expect(resolve("--input", input, endpoint)).toBe("example/widgets");
+  expect(resolve("--input", "fixtures/body.json", endpoint)).toBe("example/widgets");
+  expect(resolve("--input", input, otherEndpoint)).toBe("example/gadgets");
+  expect(resolve("--input=" + input, "-XPOST", "--", endpoint)).toBe("example/widgets");
+  expect(resolve(endpoint, "--input", input)).toBe("example/widgets");
+
+  const dashPrefixedInput = "-Rfixtures/body.json";
+  expect(resolve("--input", dashPrefixedInput, endpoint)).toBe("example/widgets");
+  expect(resolve(endpoint, "--input", dashPrefixedInput)).toBe("example/widgets");
+  expect(resolve(endpoint, "--input", dashPrefixedInput, "-R", "example/override")).toBe("example/override");
+});
 
 const exec = promisify(execFile);
 const cleanups: Array<() => Promise<unknown>> = [];
