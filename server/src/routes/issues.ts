@@ -446,6 +446,7 @@ import {
   normalizeIssueExecutionPolicy,
   safeNormalizeIssueExecutionPolicy,
   parseIssueExecutionState,
+  pendingReviewEscalationTarget,
   redactIssueMonitorExternalRef,
   setIssueExecutionPolicyMonitorScheduledBy,
 } from "../services/issue-execution-policy.js";
@@ -3850,11 +3851,19 @@ function logReviewWriteCi(input: { issueId: string; runId: string | null | undef
   logger.info({ issueId: input.issueId, runId: input.runId ?? null, headSha, source: "review-recovery", state: input.ci.state, reason, transportCalls: input.diagnostic?.transportCalls ?? null, budget: input.diagnostic?.budget ?? null }, "review_write_ci_gate");
 }
 
-function assertReviewVerdictHead(comment: string | null | undefined, ci: Awaited<ReturnType<ReviewPullRequestCiResolver>>): void {
+function assertReviewVerdictHead(comment: string | null | undefined, ci: Awaited<ReturnType<ReviewPullRequestCiResolver>>, requireFullHead = false): void {
   if (ci.reason?.split(";")[0] === "head_moved") {
     throw unprocessable("Pull request head changed. Wait for work product sync, review the current head, and resubmit the verdict.");
   }
   const firstLine = comment?.split(/\r?\n/, 1)[0];
+  if (requireFullHead && (ci.state !== "no_pull_request" || ci.pullRequestUrl || ci.headSha)) {
+    if (!/^REQUEST CHANGES\s+PR\s+#\d+\s+[0-9a-f]{40}(?=$|[\s:])/i.test(firstLine ?? "")) {
+      throw unprocessable("Requesting changes on an escalated review requires the full pull request head SHA.");
+    }
+    if (!ci.headSha || ci.reason?.startsWith("budget_exhausted_cached_")) {
+      throw unprocessable("Cannot verify the current pull request head. Retry after GitHub access recovers.");
+    }
+  }
   const declared = /^(?:APPROVE|REQUEST CHANGES)\s+PR\s+#\d+\b/i.test(firstLine ?? "") ? declaredReviewedHead(firstLine) : null;
   if (ci.headSha && declared && !verdictCoversHead(firstLine, ci.headSha)) {
     throw unprocessable("Review verdict names a superseded pull request head. Review the current head and resubmit the verdict.");
@@ -15258,9 +15267,10 @@ export function issueRoutes(
       // stage's return assignee when the participant moves it to in_progress (changes
       // requested). Gate that assignee, not the reviewer: otherwise every REQUEST CHANGES
       // by a reviewer on a code task was refused with issue_requires_engineer (01.11).
-      const stageState = existing.executionState as Record<string, unknown> | null;
-      const stageParticipant = stageState?.currentParticipant as Record<string, unknown> | null | undefined;
-      const stageReturnAssignee = stageState?.returnAssignee as Record<string, unknown> | null | undefined;
+      const stageState = parseIssueExecutionState(existing.executionState);
+      const stageEscalationTarget = pendingReviewEscalationTarget(stageState);
+      const stageParticipant = stageEscalationTarget ?? stageState?.currentParticipant;
+      const stageReturnAssignee = stageState?.returnAssignee;
       const stageHandsBack =
         stageState?.status === "pending" &&
         (stageState?.currentStageType === "review" ||
@@ -15270,7 +15280,7 @@ export function issueRoutes(
         targetStatus === "in_progress" &&
         stageParticipant?.type === "agent" &&
         typeof stageParticipant?.agentId === "string" &&
-        stageParticipant.agentId === existing.assigneeAgentId;
+        (stageEscalationTarget !== null || stageParticipant.agentId === existing.assigneeAgentId);
       const stageHandBackAssigneeId =
         stageHandsBack &&
         stageReturnAssignee?.type === "agent" &&
@@ -15977,12 +15987,13 @@ export function issueRoutes(
         let diagnostic: Parameters<NonNullable<Parameters<typeof createReviewPullRequestCiResolver>[0]["onDiagnostic"]>>[0] | null = null;
         // OPE-15004: the write verdict gate is review admission — its reads are
         // always fresh, never served from the read cache.
-        const ci = await (opts.resolveReviewPullRequestCi ?? createReviewPullRequestCiResolver({ db, admission: true, allowCachedReviewReturn: transition.decision.outcome === "changes_requested", onDiagnostic: (value) => { diagnostic = value; } }))({
+        const escalatedReturn = stageEscalationTarget !== null && transition.decision.outcome === "changes_requested";
+        const ci = await (opts.resolveReviewPullRequestCi ?? createReviewPullRequestCiResolver({ db, admission: true, allowCachedReviewReturn: transition.decision.outcome === "changes_requested" && !escalatedReturn, onDiagnostic: (value) => { diagnostic = value; } }))({
           companyId: existing.companyId,
           issueId: existing.id,
         });
         logReviewWriteCi({ issueId: existing.id, runId: actor.runId, ci, diagnostic });
-        assertReviewVerdictHead(commentBody, ci);
+        assertReviewVerdictHead(commentBody, ci, escalatedReturn);
         reviewCiAudit = (ci.reason === "budget_exhausted_cached_success" || ci.reason === "budget_exhausted_cached_failure") && transition.decision?.outcome === "changes_requested"
           ? { source: ci.reason, headSha: ci.headSha } : null;
         if (ci.state === "pending" || ci.state === "unknown" || (ci.state === "complete" && ((ci.finalCheckConclusion !== "success" && !(ci.reason === "budget_exhausted_cached_failure" && transition.decision?.outcome === "changes_requested")) || (transition.decision?.outcome === "approved" && ci.reason?.startsWith("budget_exhausted_cached_"))))) {
@@ -17290,8 +17301,10 @@ export function issueRoutes(
               monitorExplicitlyUpdated:
                 req.body.executionPolicy !== undefined && monitorChanged,
             });
+            const lockedState = parseIssueExecutionState(lockedExisting.executionState);
+            const lockedEscalationTarget = pendingReviewEscalationTarget(lockedState);
             if (documentationReturnCandidate && lockedTransition.patch.status === "in_progress") {
-              const lockedState = parseIssueExecutionState(lockedExisting.executionState);
+              const lockedParticipant = lockedEscalationTarget ?? lockedState?.currentParticipant;
               const currentLabels = await tx.select({ name: labels.name }).from(issueLabels)
                 .innerJoin(labels, eq(labels.id, issueLabels.labelId))
                 .where(eq(issueLabels.issueId, lockedExisting.id));
@@ -17304,8 +17317,8 @@ export function issueRoutes(
                 projectId: lockedExisting.projectId,
                 returningToOriginalEditor: lockedTransition.decision?.outcome === "changes_requested" &&
                   lockedExisting.status === "in_review" && lockedState?.status === "pending" &&
-                  lockedState.currentStageType === "review" && lockedState.currentParticipant?.type === "agent" &&
-                  lockedState.currentParticipant.agentId === actor.agentId && lockedState.returnAssignee?.type === "agent" &&
+                  lockedState.currentStageType === "review" && lockedParticipant?.type === "agent" &&
+                  lockedParticipant.agentId === actor.agentId && lockedState.returnAssignee?.type === "agent" &&
                   lockedState.returnAssignee.agentId === stageHandBackAssigneeId &&
                   lockedTransition.patch.assigneeAgentId === stageHandBackAssigneeId,
               });
@@ -17336,12 +17349,13 @@ export function issueRoutes(
               let diagnostic: Parameters<NonNullable<Parameters<typeof createReviewPullRequestCiResolver>[0]["onDiagnostic"]>>[0] | null = null;
               // OPE-15004: the write verdict gate is review admission — its reads are
               // always fresh, never served from the read cache.
-              const ci = await (opts.resolveReviewPullRequestCi ?? createReviewPullRequestCiResolver({ db, admission: true, allowCachedReviewReturn: lockedTransition.decision.outcome === "changes_requested", onDiagnostic: (value) => { diagnostic = value; } }))({
+              const escalatedReturn = lockedEscalationTarget !== null && lockedTransition.decision.outcome === "changes_requested";
+              const ci = await (opts.resolveReviewPullRequestCi ?? createReviewPullRequestCiResolver({ db, admission: true, allowCachedReviewReturn: lockedTransition.decision.outcome === "changes_requested" && !escalatedReturn, onDiagnostic: (value) => { diagnostic = value; } }))({
                 companyId: lockedExisting.companyId,
                 issueId: lockedExisting.id,
               });
               logReviewWriteCi({ issueId: lockedExisting.id, runId: actor.runId, ci, diagnostic });
-              assertReviewVerdictHead(commentBody, ci);
+              assertReviewVerdictHead(commentBody, ci, escalatedReturn);
               reviewCiAudit = (ci.reason === "budget_exhausted_cached_success" || ci.reason === "budget_exhausted_cached_failure") && lockedTransition.decision?.outcome === "changes_requested"
                 ? { source: ci.reason, headSha: ci.headSha } : null;
               if (ci.state === "pending" || ci.state === "unknown" || (ci.state === "complete" && ((ci.finalCheckConclusion !== "success" && !(ci.reason === "budget_exhausted_cached_failure" && lockedTransition.decision?.outcome === "changes_requested")) || (lockedTransition.decision?.outcome === "approved" && ci.reason?.startsWith("budget_exhausted_cached_"))))) {

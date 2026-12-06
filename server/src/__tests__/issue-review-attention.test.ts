@@ -169,6 +169,25 @@ describeEmbeddedPostgres("issue review attention", () => {
     });
   });
 
+  it("reports the escalation target as the review path despite a stale participant", async () => {
+    const { companyId, agentId } = await seed();
+    const stale = randomUUID();
+    await db.insert(agents).values({ id: stale, companyId, name: "Outgoing reviewer", role: "reviewer", status: "idle" });
+    const issueId = await insertReview({
+      companyId, agentId, identifier: "RVA-ESC",
+      executionState: {
+        status: "pending", currentStageId: randomUUID(), currentStageIndex: 0, currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: stale, userId: null },
+        escalationToParticipant: { type: "agent", agentId, userId: null },
+        escalationReason: "review_round_limit", returnAssignee: null, lastDecisionId: null, lastDecisionOutcome: null,
+      },
+    });
+    const row = (await svc.list(companyId, { status: "in_review" })).find((issue) => issue.id === issueId);
+    expect(row?.reviewAttention).toMatchObject({
+      state: "covered", paths: [expect.objectContaining({ kind: "execution_participant", ref: agentId })],
+    });
+  });
+
   it("reports every healthy review path as covered", async () => {
     const { companyId, agentId } = await seed();
     const interactionIssueId = await insertReview({ companyId, agentId, identifier: "RVA-2" });

@@ -529,6 +529,11 @@ export function parseIssueExecutionState(input: unknown): IssueExecutionState | 
   return parsed.data;
 }
 
+export function pendingReviewEscalationTarget(state: IssueExecutionState | null): IssueExecutionStagePrincipal | null {
+  return state?.status === PENDING_STATUS && state.currentStageType === "review" &&
+    state.escalationReason === "review_round_limit" ? state.escalationToParticipant ?? null : null;
+}
+
 export function assigneePrincipal(input: AssigneeLike): IssueExecutionStagePrincipal | null {
   if (input.assigneeAgentId) {
     return { type: "agent", agentId: input.assigneeAgentId, userId: null };
@@ -1190,7 +1195,12 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       throw unprocessable("Cannot mark release task done without current signed deployment evidence.");
     }
   };
-  const existingState = parseIssueExecutionState(input.issue.executionState);
+  const storedState = parseIssueExecutionState(input.issue.executionState);
+  const escalationTarget = pendingReviewEscalationTarget(storedState);
+  // Legacy writes could leave the outgoing reviewer and their round count in the stage.
+  const existingState = storedState && escalationTarget && !principalsEqual(storedState.currentParticipant, escalationTarget)
+    ? { ...storedState, currentParticipant: escalationTarget, changesRequestedCount: 0 }
+    : storedState;
   const currentAssignee = assigneePrincipal(input.issue);
   const actor = actorPrincipal(input.actor);
   const excludedExecutors = executorPrincipals({
@@ -1205,6 +1215,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   const currentStage = input.policy ? findStageById(input.policy, existingState?.currentStageId) : null;
   const requestedStatus = input.requestedStatus;
   const activeStage = currentStage && existingState?.status === PENDING_STATUS ? currentStage : null;
+  if (escalationTarget && input.issue.status === "in_review" && requestedStatus === "in_progress") {
+    if (!principalsEqual(escalationTarget, actor)) {
+      throw unprocessable("Only the escalated reviewer can advance the current execution stage");
+    }
+    if (requestedAssigneePatchProvided) {
+      throw unprocessable("An escalated review returns to the saved assignee; omit the assignee fields");
+    }
+  }
   const effectiveReviewRequest = input.reviewRequest === undefined
     ? existingState?.reviewRequest ?? null
     : input.reviewRequest;
@@ -1323,7 +1341,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       currentParticipant.type === "user" &&
       !stageHasParticipant(activeStage, currentParticipant) &&
       (existingState?.changesRequestedCount ?? 0) >= resolveMaxReviewRounds(input.policy);
-    const escalatedHold = escalatedAgentHold || escalatedHumanHold;
+    const escalatedHold = escalationTarget !== null || escalatedAgentHold || escalatedHumanHold;
     if (escalatedHold && !principalsEqual(currentParticipant, actor)) {
       // An empty patch would not override the caller's own requested fields,
       // so a status or assignee change from a non-escalated actor must be
@@ -1338,7 +1356,8 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       }
       const holdDrifted =
         input.issue.status !== "in_review" ||
-        !principalsEqual(currentAssignee, currentParticipant);
+        !principalsEqual(currentAssignee, currentParticipant) ||
+        !principalsEqual(storedState?.currentParticipant ?? null, currentParticipant);
       if (holdDrifted) {
         patch.status = "in_review";
         Object.assign(patch, patchForPrincipal(currentParticipant));
@@ -1458,6 +1477,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           participant,
           returnAssignee: safeReturnAssignee(existingState?.returnAssignee ?? currentAssignee, nextStage, input.issue, actor),
           reviewRequest: input.reviewRequest ?? null,
+          ...(escalationTarget ? { escalationToParticipant: null } : {}),
         });
         return {
           patch,
@@ -1816,6 +1836,12 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     participant,
     returnAssignee,
     reviewRequest: input.reviewRequest ?? null,
+    // A resubmission can select a different participant from the stage roster.
+    // Do not carry the old escalation assignment into that new pending stage.
+    ...(existingState?.status === CHANGES_REQUESTED_STATUS &&
+      !principalsEqual(existingState.escalationToParticipant ?? null, participant)
+      ? { escalationToParticipant: null }
+      : {}),
   });
   return {
     patch,
