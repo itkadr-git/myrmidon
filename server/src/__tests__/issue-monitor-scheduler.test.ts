@@ -1,14 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@myrmidon/shared";
 import {
   activityLog,
   agentRuntimeState,
+  agentTaskSessions,
   agentWakeupRequests,
   agents,
   companies,
+  companySecretVersions,
+  companySecrets,
   companySkills,
+  costEvents,
   createDb,
   documentRevisions,
   documents,
@@ -27,6 +31,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { secretService } from "../services/secrets.ts";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.ts";
 import { createPgReviewRoutingStore } from "../myrmidon/review-routing/store.js";
 import { buildReviewRoutingReassignPatch, readPendingAgentReview } from "../myrmidon/review-routing/policy.js";
@@ -116,11 +121,15 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     await db.delete(environmentLeases);
     await db.delete(workspaceRuntimeServices);
     await db.delete(issues);
+    await db.delete(agentTaskSessions);
+    await db.delete(costEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(agentRuntimeState);
     await db.delete(agents);
     await db.delete(companySkills);
+    await db.delete(companySecretVersions);
+    await db.delete(companySecrets);
     await db.delete(companies);
   }
 
@@ -261,6 +270,104 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(wakeup?.reason).toBe("issue_monitor_due");
     expect(wakeup?.payload).toMatchObject({ issueId, nextCheckAt: nextCheckAt.toISOString() });
   });
+
+  it("dispatches one fresh Hermes route after a terminal monitor compression overflow", async () => {
+    const { companyId, issueId, agentId, nextCheckAt } = await seedFixture({ issueStatus: "blocked" });
+    await db.update(issues).set({
+      executionPolicy: sql`${issues.executionPolicy} || '{"commentRequired":false}'::jsonb`,
+    }).where(eq(issues.id, issueId));
+    const gateway = "http://127.0.0.1:8642";
+    const llmBase = "https://litellm-monitor.example.invalid";
+    const adminName = "monitor_test_llm_admin";
+    await secretService(db).create(companyId, {
+      name: adminName, key: adminName, provider: "local_encrypted", value: "fixture-only-admin",
+    });
+    const limit = 256_000;
+    await db.update(agents).set({ adapterType: "hermes_gateway", adapterConfig: {
+      apiBaseUrl: gateway, token: "fixture-only", sessionKeyStrategy: "issue", timeoutSec: 5,
+      pollIntervalMs: 250, inputLimitTokens: limit,
+      payloadTemplate: { previous_response_id: "old-response", conversation_history: [{ role: "user", content: "old history" }] },
+    } }).where(eq(agents.id, agentId));
+
+    const requests: Record<string, unknown>[] = [];
+    const terminal = new Map<string, Record<string, unknown>>();
+    const terminalReads = new Set<string>();
+    vi.stubEnv("MYRMIDON_AGENT_JWT_SECRET", "issue-monitor-test-secret");
+    vi.stubEnv("MYRMIDON_LITELLM_BASE_URL", llmBase);
+    vi.stubEnv("MYRMIDON_LITELLM_ADMIN_KEY_SECRET", adminName);
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { origin, pathname } = new URL(String(input));
+      if (origin === llmBase && ["/key/generate", "/key/delete"].includes(pathname)) return Response.json({});
+      if (origin !== gateway) throw new Error("Unexpected outbound request in monitor test");
+      if (pathname === "/v1/runs" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        requests.push(body);
+        const runId = `fixture-${requests.length}`;
+        const fresh = typeof body.session_id === "string" && body.session_id.endsWith(":g2") &&
+          !body.previous_response_id && !body.conversation_history;
+        terminal.set(runId, fresh
+          ? { status: "completed", session_id: "canonical-new", usage: { input_tokens: 120 }, output: "checked queue" }
+          : { status: "failed", session_id: "canonical-old", completed: false,
+              error: "Context compression could not bring this session under the model's context window (316438/256000 tokens)." });
+        return Response.json({ run_id: runId, status: "started" });
+      }
+      const runId = pathname.split("/")[3]!;
+      const state = terminal.get(runId);
+      if (!state) return new Response(null, { status: 404 });
+      if (pathname.endsWith("/events")) {
+        const { session_id: _sessionId, ...event } = state;
+        return new Response(`event: run.${state.status}\ndata: ${JSON.stringify(event)}\n\n`, {
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      terminalReads.add(runId);
+      return Response.json(state);
+    });
+    try {
+      const heartbeat = heartbeatService(db);
+      expect((await heartbeat.tickTimers(nextCheckAt)).enqueued).toBe(1);
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      const before = await db.select().from(heartbeatRuns);
+      expect(before.map(({ status, errorCode, scheduledRetryReason }) => ({ status, errorCode, scheduledRetryReason })))
+        .toEqual([expect.objectContaining({ status: "failed" })]);
+      const [failed] = before;
+      expect(failed).toMatchObject({ status: "failed", resultJson: { errorFamily: "input_overflow" } });
+
+      // Re-arm the fixture only; the two timer calls compete for the same due tick.
+      const retryAt = new Date(nextCheckAt.getTime() + 60_000);
+      await db.update(issues).set({ monitorNextCheckAt: retryAt }).where(eq(issues.id, issueId));
+      const ticks = await Promise.all([heartbeat.tickTimers(retryAt), heartbeat.tickTimers(retryAt)]);
+      expect(ticks.map((tick) => tick.enqueued).sort()).toEqual([0, 1]);
+      await heartbeat.resumeQueuedRuns();
+      await vi.waitFor(async () => {
+        const rows = await db.select().from(heartbeatRuns);
+        expect(rows.map(({ status, error, scheduledRetryReason, contextSnapshot }) => ({
+          status, error, scheduledRetryReason, reason: contextSnapshot?.wakeReason,
+        }))).toEqual(expect.arrayContaining([expect.objectContaining({ status: "succeeded" })]));
+      }, { timeout: 7_000 });
+
+      const runs = await db.select().from(heartbeatRuns);
+      expect(runs).toHaveLength(2);
+      const recovered = runs.find((run) => run.id !== failed!.id);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.session_id).toBe(`${requests[0]?.session_id}:g2`);
+      expect(requests[1]).not.toHaveProperty("previous_response_id");
+      expect(requests[1]).not.toHaveProperty("conversation_history");
+      expect(terminalReads).toEqual(new Set(["fixture-1", "fixture-2"]));
+      expect(failed?.resultJson?.canonicalSessionFingerprint).toEqual(expect.any(String));
+      expect(recovered).toMatchObject({ status: "succeeded", resultJson: {
+        dispatchedIssueSessionGeneration: 2, canonicalSessionFingerprint: expect.any(String),
+      }, usageJson: { inputTokens: 120 } });
+      expect(recovered?.resultJson?.canonicalSessionFingerprint).not.toBe(failed?.resultJson?.canonicalSessionFingerprint);
+      expect(Number(recovered?.usageJson?.inputTokens)).toBeLessThan(limit);
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue).toMatchObject({ monitorNextCheckAt: null, monitorAttemptCount: 2 });
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
 
   it("does not wake the assignee for a due monitor while a human review is pending", async () => {
     const { issueId, agentId, nextCheckAt } = await seedFixture({ issueStatus: "in_review" });

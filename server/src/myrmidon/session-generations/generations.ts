@@ -48,7 +48,21 @@ export interface SessionGenerationRunRow {
   createdAt: Date | string;
   sessionIdAfter: string | null;
   sessionIdBefore: string | null;
+  dispatchedIssueSessionGeneration?: number | null;
   resultSummary?: string | null;
+}
+
+/** Use absolute floors for recorded routes; adding them retires a route twice. */
+export function resolveIssueRouteGeneration(input: {
+  thresholdGeneration: number;
+  overflow: { next: number; legacy: number };
+  legacyResets?: number;
+  preflightRoute?: number;
+  reset?: boolean;
+}): number {
+  const legacyFloor = 1 + input.overflow.legacy + (input.legacyResets ?? 0);
+  return Math.max(input.thresholdGeneration, input.overflow.next, input.preflightRoute ?? 1, legacyFloor) +
+    (input.reset ? 1 : 0);
 }
 
 /** The state of the task's current session generation. */
@@ -83,8 +97,12 @@ export interface SessionGenerationDecision {
 }
 
 function readRowKey(row: SessionGenerationRunRow, prefix: string): string | null {
+  const dispatched = row.dispatchedIssueSessionGeneration;
+  if (typeof dispatched === "number" && Number.isSafeInteger(dispatched) && dispatched >= 1) {
+    return withSessionGeneration(prefix, dispatched);
+  }
   for (const candidate of [row.sessionIdAfter, row.sessionIdBefore]) {
-    if (typeof candidate === "string" && candidate.startsWith(prefix)) return candidate;
+    if (candidate === prefix || (candidate?.startsWith(prefix) && /^:g\d+$/.test(candidate.slice(prefix.length)))) return candidate;
   }
   return null;
 }

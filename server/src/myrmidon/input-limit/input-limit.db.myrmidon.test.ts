@@ -14,6 +14,7 @@ import {
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
+  issues,
   litellmModels,
 } from "@myrmidon/db";
 import {
@@ -25,6 +26,9 @@ import {
   INPUT_LIMIT_FRESH_SESSION_ACTION,
   planInputLimit,
 } from "./input-limit.js";
+import { eq } from "drizzle-orm";
+import { readOverflowSessionGeneration } from "../input-overflow-guard.js";
+import { resolveIssueRouteGeneration } from "../session-generations/generations.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -52,6 +56,7 @@ describeEmbeddedPostgres("myrmidon(OPE-6168) model input-limit pre-check in the 
   afterEach(async () => {
     await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
+    await db.delete(issues);
     await db.delete(litellmModels);
     await db.delete(agents);
     await db.delete(companies);
@@ -157,6 +162,23 @@ describeEmbeddedPostgres("myrmidon(OPE-6168) model input-limit pre-check in the 
     await seedRun(ctx, { usageJson: prompt(100) });
     const result = await plan(ctx);
     expect(result.decision.reset).toBe(false);
+  });
+
+  it("reuses one next monitor route for duplicate failures without touching the monitor schedule", async () => {
+    const ctx = await seed();
+    await db.insert(issues).values({ id: ctx.issueId, companyId: ctx.companyId, title: "Queue", monitorAttemptCount: 3,
+      monitorNextCheckAt: new Date(BASE_TIME), monitorNotes: "checkpoint" });
+    const readIssue = async () => (await db.select().from(issues).where(eq(issues.id, ctx.issueId)))[0];
+    const before = await readIssue();
+    const overflow = (generation: number) => ({ errorFamily: "input_overflow", dispatchedIssueSessionGeneration: generation });
+    await seedRun(ctx, { status: "failed", resultJson: overflow(3) });
+    await seedRun(ctx, { status: "failed", resultJson: overflow(3) });
+    await seedRun(ctx, { status: "running", resultJson: overflow(8) });
+    await seedRun({ ...ctx, issueId: randomUUID() }, { status: "failed", resultJson: overflow(9) });
+    await seedRun(ctx, { status: "failed", resultJson: { ...overflow(4), errorFamily: "permanent_config_error" } });
+    const reads = await Promise.all([readOverflowSessionGeneration(db, ctx), readOverflowSessionGeneration(db, ctx)]);
+    expect(reads.map((entry) => resolveIssueRouteGeneration({ thresholdGeneration: 4, overflow: entry }))).toEqual([4, 4]);
+    expect(await readIssue()).toEqual(before);
   });
 
   it("ignores runs of other issues and cancelled runs", async () => {
