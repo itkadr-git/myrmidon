@@ -740,7 +740,7 @@ type PlannedSkillReassignment = {
 };
 
 type RuntimeSkillSourceResolution =
-  | { status: "available"; source: string }
+  | { status: "available"; source: string; revisionManifest?: PaperclipSkillEntry["revisionManifest"] }
   | { status: "missing"; source: string; detail: string };
 
 const skillInventoryRefreshPromises = new Map<string, Promise<void>>();
@@ -6258,7 +6258,14 @@ export function companySkillService(db: Db) {
       // runtime while the library still shows it installed.
       try {
         const versionSource = await materializeVersionSnapshot(companyId, skill, version);
-        if (versionSource) return { status: "available", source: versionSource };
+        if (versionSource) return {
+          status: "available",
+          source: versionSource,
+          revisionManifest: version.fileInventory.map((file) => ({
+            path: normalizePortablePath(file.path),
+            sha256: createHash("sha256").update(file.content, "utf8").digest("hex"),
+          })),
+        };
         return { status: "missing", source: versionPath, detail: "The selected skill version produced no files." };
       } catch (error) {
         return {
@@ -6338,6 +6345,8 @@ export function companySkillService(db: Db) {
         source: sourceResolution.source,
         versionId: options.versionSelections?.get(skill.key) ?? null,
         currentVersionId: skill.currentVersionId,
+        ...(sourceResolution.status === "available" && sourceResolution.revisionManifest
+          ? { revisionManifest: sourceResolution.revisionManifest } : {}),
         sourceStatus: sourceResolution.status,
         missingDetail: sourceResolution.status === "missing" ? sourceResolution.detail : null,
       });

@@ -336,6 +336,7 @@ export interface PaperclipSkillEntry {
   source: string;
   versionId?: string | null;
   currentVersionId?: string | null;
+  revisionManifest?: Array<{ path: string; sha256: string }>;
   sourceStatus?: "available" | "missing";
   missingDetail?: string | null;
 }
@@ -4262,6 +4263,12 @@ function normalizeConfiguredPaperclipRuntimeSkills(
         entry.currentVersionId.trim().length > 0
           ? entry.currentVersionId.trim()
           : null,
+      ...(Array.isArray(entry.revisionManifest)
+        ? { revisionManifest: entry.revisionManifest.map((value) => {
+            const file = parseObject(value);
+            return { path: asString(file.path, ""), sha256: asString(file.sha256, "") };
+          }) }
+        : {}),
       sourceStatus: entry.sourceStatus === "missing" ? "missing" : "available",
       missingDetail:
         typeof entry.missingDetail === "string" &&

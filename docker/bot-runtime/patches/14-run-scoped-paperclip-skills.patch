@@ -1,3 +1,14 @@
+diff --git a/gateway/platforms/api_server.py b/gateway/platforms/api_server.py
+--- a/gateway/platforms/api_server.py
++++ b/gateway/platforms/api_server.py
+@@ -2283,5 +2283,6 @@
+     async def _handle_health(self, request: "web.Request") -> "web.Response":
+         """GET /health — simple health check."""
+-        return web.json_response({"status": "ok", "platform": "hermes-agent", "version": _hermes_version()})
++        return web.json_response({"status": "ok", "platform": "hermes-agent", "version": _hermes_version(),
++                                  "paperclip_skills_inventory": 2})
+
+     @_require_auth
 diff --git a/gateway/platforms/api_server_runs.py b/gateway/platforms/api_server_runs.py
 index c6aeb92..4e6b2cc 100644
 --- a/gateway/platforms/api_server_runs.py
@@ -7,7 +18,7 @@ index c6aeb92..4e6b2cc 100644
      # the task copy via ``myr-ws open`` before the model starts.
      workspace: Optional[Dict[str, str]] = None
 +    # myrmidon(1.6.6-HERMES-SKILLS-A): run-scoped Myrmidon-managed skills —
-+    # ``[{"path", "name", "content"}]`` or None. Materialized into the run
++    # A skill inventory or None. Materialized into the run
 +    # profile's ``skills/paperclip-managed/`` segment in _run_agent_sync,
 +    # before the model starts (see tools/run_skills.py).
 +    paperclip_skills: Optional[List[Dict[str, Any]]] = None
@@ -45,7 +56,7 @@ index c6aeb92..4e6b2cc 100644
      self._activate_admitted_request()
      # A canonical Bot Chat that a Desktop holds live is that Desktop's to run: executing here would
      # be a second writer beside its lease (#114959). The owner's mailbox takes the turn and its
-@@ -842,6 +862,32 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
+@@ -842,6 +862,31 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
                          run.run_id, "run.workspace_fallback",
                          key=run.workspace.get("key", ""), path=opened["path"],
                          exit_code=opened["exit_code"], warning=opened["error"]))
@@ -59,15 +70,14 @@ index c6aeb92..4e6b2cc 100644
 +            if run.paperclip_skills is not None:
 +                from tools.run_skills import (
 +                    materialize_run_skills, reset_run_skills_dir,
-+                    set_run_skills_dir, verify_run_skills)
-+                written = materialize_run_skills(run.paperclip_skills)
-+                missing = verify_run_skills(run.paperclip_skills, written)
-+                if missing is not None:
-+                    from tools.run_skills import skip_reason
++                    set_run_skills_dir)
++                try:
++                    written = materialize_run_skills(run.paperclip_skills)
++                except (ValueError, OSError) as exc:
++                    reason = str(exc) if type(exc) is ValueError else "invalid bytes or filesystem error"
 +                    raise RuntimeError(
 +                        "Cannot start without the required Myrmidon-managed skills: "
-+                        f"{missing}: skill was not materialized in the run profile "
-+                        f"({skip_reason(run.paperclip_skills, missing)})")
++                        + reason) from None
 +                from tools.skills_tool import _skills_dir
 +                resets.append((set_run_skills_dir(
 +                    str(_skills_dir() / "paperclip-managed")), reset_run_skills_dir))
@@ -107,40 +117,17 @@ index 1875be3..899c437 100644
      items: Mapping[str, str], out: dict, *, unwrap_force: bool,
 --- /dev/null
 +++ b/tools/run_skills.py
-@@ -0,0 +1,169 @@
-+"""myrmidon(G1): run-scoped Myrmidon-managed skill materialization (1.6.6-HERMES-SKILLS-A).
-+
-+The board's hermes_gateway adapter cannot reach the gateway's filesystem: it
-+talks to the API only, and the pinned API surface has no endpoint that writes
-+a profile's skills or its skills.external_dirs. The adapter therefore carries
-+the run's desired skills in the /v1/runs body field ``paperclip_skills`` —
-+``[{"path": <rel>, "name": <frontmatter name>, "content": <SKILL.md text>}]``
-+— and ``_run_agent_sync`` materializes them here, inside the run's profile
-+scope, before the model starts: each entry lands at
-+``<profile skills root>/paperclip-managed/<path>/SKILL.md``.
-+
-+Isolation discipline (mirrors the board-side hermes_local reconcile):
-+
-+* Writes go only to this run's profile (``tools/skills_tool._skills_dir``
-+  honours the profile scope bound by ``_profile_scope``) and only under the
-+  ``paperclip-managed`` segment, so two agents running side by side on one
-+  gateway never share a target.
-+* Removal touches only the managed segment of THIS profile — stale entries a
-+  previous run of this agent delivered are removed; directories outside the
-+  segment are never looked at, let alone modified.
-+* Path safety: an entry whose ``path`` would escape the managed root (``..``,
-+  absolute, empty, unsafe characters) is skipped, never written; the verify
-+  step then fails the run on it instead of starting without the skill.
-+
-+``materialize_run_skills`` returns ``{name: relpath}`` for the entries
-+actually written; ``verify_run_skills`` compares that with the desired set
-+and names the first missing skill, so a half-written delivery fails loudly
-+before the model sees a turn.
-+"""
+@@ -0,0 +1,205 @@
++"""Deliver a run's verified skill inventory inside its active Hermes profile."""
 +
 +from __future__ import annotations
 +
-+import shutil
++import base64
++import binascii
++import hashlib
++import re
++import stat
++import tempfile
 +from contextvars import ContextVar, Token
 +from pathlib import Path
 +from typing import Any, Dict, List, Optional
@@ -149,7 +136,8 @@ index 1875be3..899c437 100644
 +_SKILL_FILE = "SKILL.md"
 +_MAX_SKILLS = 200
 +_MAX_CONTENT_BYTES = 512 * 1024
-+_NAME_SAFE = set("abcdefghijklmnopqrstuvwxyz0123456789._-")
++_MAX_FILES = 2048
++_MAX_TOTAL_BYTES = 5 * 1024 * 1024
 +
 +# The managed skills root of the current run's profile, or None when the
 +# request carried no ``paperclip_skills`` field. Bound in the run's executor
@@ -188,92 +176,150 @@ index 1875be3..899c437 100644
 +    return _skills_dir() / _MANAGED_SEGMENT
 +
 +
-+def _safe_relpath(raw: Any) -> Optional[str]:
-+    """A delivery path, or None when it would escape the managed root."""
-+    if not isinstance(raw, str):
-+        return None
-+    rel = raw.strip().strip("/").replace("\\", "/")
-+    if not rel:
-+        return None
-+    parts = [p for p in rel.split("/") if p]
-+    if any(p in (".", "..") or not set(p.lower()) <= _NAME_SAFE for p in parts):
-+        return None
-+    return "/".join(parts)
++def _safe_path(value: Any, *, skill: bool = False) -> bool:
++    if not isinstance(value, str) or len(value) > 1024:
++        return False
++    pattern = r"[a-zA-Z0-9._-]{1,255}" if skill else r"[a-zA-Z0-9._ -]{1,255}"
++    return (not skill or "/" not in value) and all(
++        part not in (".", "..") and part == part.strip() and re.fullmatch(pattern, part)
++        for part in value.split("/")
++    )
++
++
++def _digest(data: bytes) -> str:
++    return hashlib.sha256(data).hexdigest()
++
++
++def _decode_entries(entries):
++    """Validate the entire delivery before touching any existing files."""
++    if len(entries) > _MAX_SKILLS:
++        raise ValueError("skill count exceeds delivery limit")
++    decoded = {}
++    count = total = 0
++    for entry in entries:
++        rel, name = entry.get("path"), entry.get("name")
++        if not _safe_path(rel, skill=True) or not _safe_path(name, skill=True):
++            raise ValueError("invalid skill path or name")
++        if rel in decoded or any(previous == name for previous, _ in decoded.values()):
++            raise ValueError("duplicate skill path or name")
++        content = entry.get("content")
++        files = {}
++        if "manifest" not in entry and "files" not in entry:
++            # Worker-first rollout: accept the old board's single-file contract.
++            if not isinstance(content, str):
++                raise ValueError(f"content is {type(content).__name__}, expected str")
++            files[_SKILL_FILE] = content.encode("utf-8")
++            count += 1
++            total += len(files[_SKILL_FILE])
++        else:
++            manifest, payload = entry.get("manifest"), entry.get("files")
++            if not isinstance(manifest, list) or not isinstance(payload, list) or len(manifest) != len(payload):
++                raise ValueError("incomplete skill inventory")
++            count += len(manifest)
++            if count > _MAX_FILES:
++                raise ValueError("file count exceeds delivery limit")
++            expected = {}
++            for item in manifest:
++                if not isinstance(item, dict):
++                    raise ValueError("invalid skill manifest")
++                path, sha = item.get("path"), item.get("sha256")
++                if (not _safe_path(path) or path in expected or not isinstance(sha, str)
++                        or not re.fullmatch(r"[0-9a-f]{64}", sha)):
++                    raise ValueError("invalid or duplicate skill file path or digest")
++                expected[path] = sha
++            for item in payload:
++                if not isinstance(item, dict):
++                    raise ValueError("invalid skill file payload")
++                path, encoded = item.get("path"), item.get("base64")
++                if not _safe_path(path) or path not in expected or path in files or not isinstance(encoded, str):
++                    raise ValueError("missing, duplicate or unexpected skill file")
++                if len(encoded) > 4 * ((_MAX_CONTENT_BYTES + 2) // 3):
++                    raise ValueError("skill file exceeds delivery limit")
++                try:
++                    data = base64.b64decode(encoded, validate=True)
++                except (ValueError, binascii.Error):
++                    raise ValueError("invalid skill file encoding") from None
++                if _digest(data) != expected[path]:
++                    raise ValueError("skill file SHA-256 mismatch")
++                if len(data) > _MAX_CONTENT_BYTES:
++                    raise ValueError("skill file exceeds delivery limit")
++                total += len(data)
++                files[path] = data
++        if total > _MAX_TOTAL_BYTES or any(len(data) > _MAX_CONTENT_BYTES for data in files.values()):
++            raise ValueError("skill content exceeds delivery limit")
++        for path in files:
++            parts = path.split("/")
++            if any("/".join(parts[:i]) in files for i in range(1, len(parts))):
++                raise ValueError("conflicting skill file paths")
++        if not files.get(_SKILL_FILE, b"").decode("utf-8").strip():
++            raise ValueError("SKILL.md is missing or empty")
++        decoded[rel] = (name, files)
++    return decoded
++
++
++def _verify_tree(root: Path, expected):
++    """Check every path and digest; never follow links in the managed tree."""
++    dirs = {parent for rel in expected for parent in Path(rel).parents}
++    seen = set()
++    if not stat.S_ISDIR(root.lstat().st_mode):
++        raise ValueError("invalid managed root")
++
++    def walk(directory):
++        for child in directory.iterdir():
++            rel = child.relative_to(root)
++            mode = child.lstat().st_mode
++            if stat.S_ISDIR(mode) and rel in dirs:
++                walk(child)
++            elif (stat.S_ISREG(mode) and rel.as_posix() in expected
++                  and child.stat().st_size <= _MAX_CONTENT_BYTES
++                  and _digest(child.read_bytes()) == expected[rel.as_posix()]):
++                seen.add(rel.as_posix())
++            else:
++                raise ValueError("unexpected path or SHA-256 mismatch in managed skills")
++
++    walk(root)
++    if seen != expected.keys():
++        raise ValueError("missing file in managed skills")
 +
 +
 +def materialize_run_skills(entries: List[Dict[str, Any]]) -> Dict[str, str]:
-+    """Write the run's skills into this profile's managed segment.
-+
-+    Returns ``{name: relpath}`` for the entries actually written; skipped
-+    entries (invalid path/name/content) are absent from the map so the
-+    caller's verification fails the run on them instead of starting without
-+    a skill.
-+    """
++    decoded = _decode_entries(entries)
 +    root = _managed_root()
-+    written: Dict[str, str] = {}
-+    root.mkdir(parents=True, exist_ok=True)
-+    for entry in entries[:_MAX_SKILLS]:
-+        if not isinstance(entry, dict):
-+            continue
-+        rel = _safe_relpath(entry.get("path"))
-+        name = entry.get("name")
-+        content = entry.get("content")
-+        if rel is None or not isinstance(name, str) or not name.strip():
-+            continue
-+        if not isinstance(content, str) or not content.strip():
-+            continue
-+        if len(content.encode("utf-8", "ignore")) > _MAX_CONTENT_BYTES:
-+            continue
-+        target_dir = root / rel
-+        target_dir.mkdir(parents=True, exist_ok=True)
-+        (target_dir / _SKILL_FILE).write_text(content, encoding="utf-8")
-+        written[name.strip()] = rel
-+    # Removal scope: only this profile's managed segment, and only entries no
-+    # longer desired. Anything else on disk is left untouched (the H1
-+    # discipline: never delete what the user or another surface put there).
-+    keep = {rel.split("/")[0] for rel in written.values()}
-+    for child in root.iterdir():
-+        if child.is_dir() and child.name not in keep:
-+            shutil.rmtree(child, ignore_errors=True)
-+    return written
++    root.parent.mkdir(parents=True, exist_ok=True)
++    if root.parent.is_symlink() or root.is_symlink():
++        raise ValueError("managed skills root must not be a symlink")
++    expected = {f"{rel}/{path}": _digest(data)
++                for rel, (_, files) in decoded.items() for path, data in files.items()}
++    # Stage beside the target, but outside the scanned skills root. Do not write
++    # into the old tree: even a retained skill may contain deleted files or links.
++    with tempfile.TemporaryDirectory(prefix=".paperclip-skills-", dir=root.parent.parent) as temp:
++        stage, backup = Path(temp) / "new", Path(temp) / "old"
++        stage.mkdir()
++        for rel, (_, files) in decoded.items():
++            for path, data in files.items():
++                target = stage / rel / path
++                target.parent.mkdir(parents=True, exist_ok=True)
++                target.write_bytes(data)
++        _verify_tree(stage, expected)
++        if root.exists():
++            root.rename(backup)
++        try:
++            stage.rename(root)
++        except OSError:
++            if backup.exists():
++                backup.rename(root)
++            raise
++        _verify_tree(root, expected)
++    return {name: rel for rel, (name, _) in decoded.items()}
 +
 +
 +def verify_run_skills(entries: List[Dict[str, Any]], written: Dict[str, str]) -> Optional[str]:
-+    """The receiver-side fact-check: every desired entry must be on disk.
-+
-+    Returns None on success, else the name of the first missing skill. An
-+    entry skipped by the path/content guards still counts as desired here —
-+    the run must fail on it, not silently start without the skill.
-+    """
-+    for entry in entries[:_MAX_SKILLS]:
-+        if not isinstance(entry, dict):
-+            continue
-+        name = entry.get("name")
-+        if isinstance(name, str) and name.strip() and name.strip() not in written:
-+            return name.strip()
++    decoded = _decode_entries(entries)
++    if written != {name: rel for rel, (name, _) in decoded.items()}:
++        return "written skills do not match the inventory"
++    try:
++        _verify_tree(_managed_root(), {f"{rel}/{path}": _digest(data)
++                                     for rel, (_, files) in decoded.items() for path, data in files.items()})
++    except (OSError, ValueError):
++        return "on-disk skills do not match the inventory"
 +    return None
-+
-+def skip_reason(entries: List[Dict[str, Any]], name: str) -> str:
-+    """Why the entry called ``name`` was not written (for the run-failure message).
-+
-+    The board adapter once sent ``content`` as a serialized Node Buffer
-+    (``{"type": "Buffer", ...}``); the guards silently skipped every entry and
-+    the only symptom was "not materialized". Name the guard that fired.
-+    """
-+    for entry in entries[:_MAX_SKILLS]:
-+        if not isinstance(entry, dict):
-+            continue
-+        entry_name = entry.get("name")
-+        if not (isinstance(entry_name, str) and entry_name.strip() == name):
-+            continue
-+        if _safe_relpath(entry.get("path")) is None:
-+            return f"unsafe or empty path {entry.get('path')!r}"
-+        content = entry.get("content")
-+        if not isinstance(content, str):
-+            return f"content is {type(content).__name__}, expected str"
-+        if not content.strip():
-+            return "content is empty"
-+        if len(content.encode("utf-8", "ignore")) > _MAX_CONTENT_BYTES:
-+            return f"content exceeds {_MAX_CONTENT_BYTES} bytes"
-+        return "unknown"
-+    return "no such entry in the field (names are matched exactly)"

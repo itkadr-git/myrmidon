@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi, afterEach } from "vitest";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -16,6 +17,10 @@ import {
 // unassign clearing only the managed entries, the run refusing to start when
 // a desired skill cannot be delivered, and the no-op path when the config
 // carries no paperclipRuntimeSkills key at all.
+
+function markdown(entry: { files: Array<{ path: string; base64: string }> }) {
+  return Buffer.from(entry.files.find((file) => file.path === "SKILL.md")!.base64, "base64").toString("utf8");
+}
 
 const MODULE_DIR = "/nonexistent-module-dir";
 
@@ -43,7 +48,7 @@ describe("reconcileGatewayPaperclipSkills", () => {
     expect(buildPaperclipSkillsField(result)).toBeUndefined();
   });
 
-  it("delivers only the desired entries, as {path, name, content} sorted by path", async () => {
+  it("delivers only the desired entries, sorted by path", async () => {
     const readFile = vi.fn(async (path: string) => {
       if (path === "/skills/alpha/SKILL.md") return "---\nname: alpha\n---\nAlpha body";
       if (path === "/skills/beta/SKILL.md") return "---\nname: beta\n---\nBeta body";
@@ -61,7 +66,7 @@ describe("reconcileGatewayPaperclipSkills", () => {
     });
     expect(result).not.toBeNull();
     expect(result!.skills.map((s) => s.path)).toEqual(["alpha", "beta"]);
-    expect(result!.skills[0]).toMatchObject({ name: "alpha", content: expect.stringContaining("Alpha body") });
+    expect(markdown(result!.skills[0])).toContain("Alpha body");
     expect(result!.desiredSkills).toEqual(["company/alpha", "company/beta"]);
     expect(readFile).toHaveBeenCalledTimes(2);
   });
@@ -77,14 +82,14 @@ describe("reconcileGatewayPaperclipSkills", () => {
 
     // Run 1 runs with skill v1
     const run1Result = await reconcileGatewayPaperclipSkills(config, { moduleDir: MODULE_DIR, readFile });
-    expect(run1Result!.skills[0]).toMatchObject({ name: "alpha", content: expect.stringContaining("version 1") });
+    expect(markdown(run1Result!.skills[0])).toContain("version 1");
 
     // Skill is edited in place (e.g. company skill file updated)
     skillBody = "version 2";
 
     // Run 2 runs and sees updated skill v2
     const run2Result = await reconcileGatewayPaperclipSkills(config, { moduleDir: MODULE_DIR, readFile });
-    expect(run2Result!.skills[0]).toMatchObject({ name: "alpha", content: expect.stringContaining("version 2") });
+    expect(markdown(run2Result!.skills[0])).toContain("version 2");
   });
 
   it("throws the board-facing message when a desired skill's source is missing", async () => {
@@ -114,7 +119,7 @@ describe("reconcileGatewayPaperclipSkills", () => {
     await expect(
       reconcileGatewayPaperclipSkills(config, { moduleDir: MODULE_DIR, readFile }),
     ).rejects.toThrow(
-      "Cannot start without the required Myrmidon-managed skills: company/alpha: cannot read the skill source (ENOENT)",
+      "Cannot start without the required Myrmidon-managed skills: company/alpha: cannot read the skill source (invalid inventory or delivery limits)",
     );
   });
 
@@ -173,7 +178,7 @@ describe("reconcileGatewayPaperclipSkills", () => {
       readFile: vi.fn(async () => "x"),
     });
     expect(result!.skills).toEqual([]);
-    expect(buildPaperclipSkillsField(result)).toBeUndefined();
+    expect(buildPaperclipSkillsField(result)).toEqual([]);
   });
 
   it("no explicit preference delivers nothing — the same contract as hermes_local (skills.ts:216-222)", async () => {
@@ -188,37 +193,12 @@ describe("reconcileGatewayPaperclipSkills", () => {
 });
 
 describe("factCheckGatewayPaperclipSkills", () => {
-  it("passes when every expected skill is in the assembled field", () => {
-    expect(() =>
-      factCheckGatewayPaperclipSkills({
-        skills: [{ path: "alpha", name: "alpha", content: "x" }],
-        expected: [{ key: "company/alpha", name: "alpha" }],
-      }),
-    ).not.toThrow();
+  it("rejects a missing skill before POST /v1/runs", () => {
+    expect(() => factCheckGatewayPaperclipSkills({
+      skills: [], expected: [{ key: "company/alpha", name: "alpha", manifest: [] }],
+    })).toThrow("company/alpha (alpha): incomplete assembled skill inventory");
   });
 
-  it("throws before POST /v1/runs when an expected skill is missing from the assembled field", () => {
-    expect(() =>
-      factCheckGatewayPaperclipSkills({
-        skills: [{ path: "alpha", name: "alpha", content: "x" }],
-        expected: [
-          { key: "company/alpha", name: "alpha" },
-          { key: "company/beta", name: "beta--0123456789" },
-        ],
-      }),
-    ).toThrow(
-      "Cannot start without the required Myrmidon-managed skills: company/beta (beta--0123456789): missing from the assembled run-body field",
-    );
-  });
-
-  it("throws when the field is empty but skills are expected", () => {
-    expect(() =>
-      factCheckGatewayPaperclipSkills({
-        skills: [],
-        expected: [{ key: "company/alpha", name: "alpha" }],
-      }),
-    ).toThrow("Cannot start without the required Myrmidon-managed skills: company/alpha");
-  });
 });
 
 describe("reconcile + fact-check with hashed runtime names (1.6.6-rc.1 regression)", () => {
@@ -259,7 +239,7 @@ describe("reconcile + fact-check with hashed runtime names (1.6.6-rc.1 regressio
       onLog,
     });
     expect(result!.unavailable).toEqual(["company/gone"]);
-    expect(result!.expected).toEqual([{ key: "company/alpha", name: "alpha--0011223344" }]);
+    expect(result!.expected).toMatchObject([{ key: "company/alpha", name: "alpha--0011223344" }]);
     expect(onLog.mock.calls.map((c) => c[0]).join("")).toContain("company/gone");
     expect(() =>
       factCheckGatewayPaperclipSkills({ skills: result!.skills, expected: result!.expected }),
@@ -268,7 +248,7 @@ describe("reconcile + fact-check with hashed runtime names (1.6.6-rc.1 regressio
 });
 
 describe("default file reader (1.6.6-rc.1 regression: Buffer content in the run body)", () => {
-  it("reads SKILL.md as text, so the serialized run body carries a string content", async () => {
+  it("serializes the exact UTF-8 bytes of SKILL.md as base64", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-skill-"));
     try {
       await fs.mkdir(path.join(dir, "alpha"));
@@ -279,8 +259,8 @@ describe("default file reader (1.6.6-rc.1 regression: Buffer content in the run 
       );
       const result = await reconcileGatewayPaperclipSkills(config, { moduleDir: MODULE_DIR });
       const wire = JSON.parse(JSON.stringify({ paperclip_skills: buildPaperclipSkillsField(result) }));
-      expect(typeof wire.paperclip_skills[0].content).toBe("string");
-      expect(wire.paperclip_skills[0].content).toContain("Текст");
+      expect(markdown(wire.paperclip_skills[0])).toContain("Текст");
+      expect(wire.paperclip_skills[0]).not.toHaveProperty("content");
       expect(wire.paperclip_skills[0].path).toBe("alpha--0011223344");
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
@@ -294,7 +274,7 @@ describe("default file reader (1.6.6-rc.1 regression: Buffer content in the run 
         moduleDir: MODULE_DIR,
         readFile: vi.fn(async () => Buffer.from("x") as unknown as string),
       }),
-    ).rejects.toThrow("SKILL.md is empty or not text");
+    ).rejects.toThrow("cannot read the skill source");
   });
 });
 
@@ -303,11 +283,50 @@ describe("buildPaperclipSkillsField", () => {
     expect(buildPaperclipSkillsField(null)).toBeUndefined();
   });
 
-  it("returns undefined for an empty delivery, so JSON drops the field entirely", () => {
-    expect(buildPaperclipSkillsField({ skills: [], desiredSkills: [], expected: [], unavailable: [] })).toBeUndefined();
+  it("sends an explicit empty delivery to clear managed skills", () => {
+    expect(buildPaperclipSkillsField({ skills: [], desiredSkills: [], expected: [], unavailable: [] })).toEqual([]);
   });
 
   it("exposes the field name the run body must carry", () => {
     expect(PAPERCLIP_SKILLS_FIELD).toBe("paperclip_skills");
   });
+});
+
+it("delivers the exact selected revision inventory, including binary and nested files", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-revision-"));
+  const files = {
+    "SKILL.md": Buffer.from("---\nname: alpha\n---\nBody\n"),
+    "scripts/one": Buffer.from("first\n"),
+    "scripts/two": Buffer.from([0, 255, 10]),
+    "resources/nested/info.txt": Buffer.from("info\n"),
+  };
+  try {
+    for (const [rel, bytes] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
+      await fs.writeFile(path.join(dir, rel), bytes);
+    }
+    const config = skillConfig([{
+      ...skillEntry("company/alpha", "alpha", dir),
+      versionId: "fixture-revision",
+      revisionManifest: Object.entries(files).map(([path, bytes]) => ({
+        path, sha256: createHash("sha256").update(bytes).digest("hex"),
+      })),
+    }], ["company/alpha"]);
+    const result = await reconcileGatewayPaperclipSkills(config, { moduleDir: MODULE_DIR });
+    const wire = JSON.parse(JSON.stringify(buildPaperclipSkillsField(result)));
+    expect(wire[0].manifest).toEqual(Object.entries(files).sort(([a], [b]) => a.localeCompare(b))
+      .map(([path, bytes]) => ({ path, sha256: createHash("sha256").update(bytes).digest("hex") })));
+    expect(Object.fromEntries(wire[0].files.map((file: { path: string; base64: string }) =>
+      [file.path, Buffer.from(file.base64, "base64")]))).toEqual(files);
+    const corrupt = structuredClone(wire);
+    corrupt[0].files[1].base64 = "eA==";
+    expect(() => factCheckGatewayPaperclipSkills({ skills: corrupt, expected: result!.expected })).toThrow();
+    await fs.unlink(path.join(dir, "scripts/two"));
+    await expect(reconcileGatewayPaperclipSkills(config, { moduleDir: MODULE_DIR }))
+      .rejects.toThrow("does not match the selected revision manifest");
+    wire[0].files.pop();
+    expect(() => factCheckGatewayPaperclipSkills({ skills: wire, expected: result!.expected })).toThrow();
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });
