@@ -8,6 +8,8 @@ export interface PutObjectInput {
   body: Buffer | Readable;
   contentType: string;
   contentLength: number;
+  // The caller journaled this fresh key and will recover incomplete writes.
+  reservedForRecovery?: boolean;
 }
 
 export interface GetObjectInput {
@@ -39,7 +41,10 @@ export interface StorageProvider {
   putObject(input: PutObjectInput): Promise<void>;
   getObject(input: GetObjectInput): Promise<GetObjectResult>;
   headObject(input: GetObjectInput): Promise<HeadObjectResult>;
-  deleteObject(input: GetObjectInput): Promise<void>;
+  // Report whether a verified publication or private staging needs cleanup;
+  // throw on a provenance mismatch.
+  verifyMigrationObject?(objectKey: string, sha256: string): Promise<boolean>;
+  deleteObject(input: GetObjectInput & { ifMatch?: string }): Promise<void>;
 }
 
 export interface PutFileInput {
@@ -48,6 +53,7 @@ export interface PutFileInput {
   originalFilename: string | null;
   contentType: string;
   body: Buffer;
+  beforeWrite?: (objectKey: string, sha256: string) => Promise<void>;
 }
 
 export interface PutFileResult {
@@ -64,5 +70,6 @@ export interface StorageService {
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range">): Promise<GetObjectResult>;
   headObject(companyId: string, objectKey: string): Promise<HeadObjectResult>;
-  deleteObject(companyId: string, objectKey: string): Promise<void>;
+  verifyMigrationObject?(companyId: string, objectKey: string, sha256: string): Promise<boolean>;
+  deleteObject(companyId: string, objectKey: string, ifMatch?: string): Promise<void>;
 }

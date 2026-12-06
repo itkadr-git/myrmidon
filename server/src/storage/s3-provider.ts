@@ -88,6 +88,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           Body: input.body,
           ContentType: input.contentType,
           ContentLength: input.contentLength,
+          IfNoneMatch: input.reservedForRecovery ? "*" : undefined,
         }),
       );
     },
@@ -147,6 +148,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         new DeleteObjectCommand({
           Bucket: bucket,
           Key: key,
+          IfMatch: input.ifMatch,
         }),
       );
     },
