@@ -107,6 +107,58 @@ describeEmbeddedPostgres("real PATCH review CI gate with isolated transport", ()
     }
   });
 
+  it("returns a drifted round-limit review to its saved author only for the escalation target and exact HEAD", async () => {
+    const { companyId } = await seedCompanyWithBoardAccess(ctx.db, "Round-limit review return");
+    const [author, previousReviewer, escalatedReviewer, issueId, stageId] = Array.from({ length: 5 }, () => randomUUID());
+    const headSha = "a1".repeat(20);
+    const url = "https://github.com/acme/app/pull/7";
+    await ctx.db.insert(agents).values([
+      { id: author, companyId, name: "Author", role: "engineer", status: "idle", adapterType: "codex_local" },
+      { id: previousReviewer, companyId, name: "Previous reviewer", role: "reviewer", status: "idle", adapterType: "codex_local" },
+      { id: escalatedReviewer, companyId, name: "Escalated reviewer", role: "reviewer", status: "idle", adapterType: "codex_local" },
+    ]);
+    const principal = (agentId: string) => ({ type: "agent", agentId, userId: null });
+    const executionState = {
+      status: "pending", currentStageId: stageId, currentStageIndex: 0, currentStageType: "review",
+      currentParticipant: principal(previousReviewer), returnAssignee: principal(author),
+      completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: "changes_requested", changesRequestedCount: 2,
+      escalationReason: "review_round_limit", escalationFromParticipant: principal(previousReviewer),
+      escalationToParticipant: principal(escalatedReviewer), reviewCycleId: null, escalationPolicyRevision: null,
+    };
+    await ctx.db.insert(issues).values({
+      id: issueId, companyId, title: "Round-limit review return", status: "in_review", priority: "medium",
+      casteKey: "engineer", createdByAgentId: author, assigneeAgentId: escalatedReviewer,
+      executionPolicy: { mode: "normal", stages: [{ id: stageId, type: "review", approvalsNeeded: 1, participants: [{ id: randomUUID(), ...principal(previousReviewer) }] }] },
+      executionState,
+    });
+    await ctx.db.insert(issueWorkProducts).values({ companyId, issueId, type: "pull_request", provider: "github", title: "Synthetic PR", url, status: "open", isPrimary: true, metadata: { repo: "acme/app", number: 7, headSha } });
+    const submit = async (agentId: string, reviewedHead: string) => {
+      const runId = randomUUID();
+      await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", contextSnapshot: { issueId } });
+      const app = routeApp(ctx.db, { type: "agent", agentId, companyId, source: "agent_key", runId } as never, (db, storage) => issueRoutes(db, storage, {
+        resolveReviewPullRequestCi: async () => ({ state: "complete", finalCheckConclusion: "success", pullRequestUrl: url, headSha }),
+      }));
+      return request(app).patch(`/api/issues/${issueId}`).send({ status: "in_progress", comment: `REQUEST CHANGES PR #7 ${reviewedHead}: correct the implementation` });
+    };
+    const decisions = () => ctx.db.select().from(issueExecutionDecisions).where(sql`${issueExecutionDecisions.issueId} = ${issueId}`);
+    for (const [agentId, reviewedHead, error] of [
+      [previousReviewer, headSha, /escalated reviewer/i],
+      [escalatedReviewer, "b2".repeat(20), /superseded pull request head/i],
+      [escalatedReviewer, headSha.slice(0, 7), /full pull request head/i],
+    ]) {
+      const rejected = await submit(agentId as string, reviewedHead as string);
+      expect(rejected.status, JSON.stringify(rejected.body)).toBe(422);
+      expect(rejected.body.error).toMatch(error);
+      expect(await decisions()).toHaveLength(0);
+      const [unchanged] = await ctx.db.select().from(issues).where(sql`${issues.id} = ${issueId}`);
+      expect(unchanged).toMatchObject({ status: "in_review", assigneeAgentId: escalatedReviewer, executionState });
+    }
+    const result = await submit(escalatedReviewer, headSha);
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(result.body).toMatchObject({ status: "in_progress", assigneeAgentId: author, executionState: { lastDecisionOutcome: "changes_requested", returnAssignee: principal(author) } });
+    expect(await decisions()).toMatchObject([{ stageId, outcome: "changes_requested", actorAgentId: escalatedReviewer }]);
+  });
+
   it("rejects unavailable CI at 2000 without a GitHub call and accepts matching fresh success", async () => {
     const { companyId } = await seedCompanyWithBoardAccess(ctx.db, "Isolated CI write gate");
     const author = randomUUID();
