@@ -405,9 +405,14 @@ describe("issue assignee invokability guard", () => {
       executionWorkspacePreference: "reuse_existing",
       executionState: {
         status: "pending",
+        currentStageId: "66666666-6666-4666-8666-666666666666",
+        currentStageIndex: 0,
         currentStageType: "review",
         currentParticipant: { type: "agent", agentId: NON_ENGINEER_AGENT_ID },
         returnAssignee: { type: "agent", agentId: IDLE_AGENT_ID },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
       },
     });
     mockIssueService.getById.mockResolvedValue(existing);
