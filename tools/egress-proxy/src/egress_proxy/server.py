@@ -23,8 +23,11 @@ health probe, not a destination, and is not journalled.
 
 from __future__ import annotations
 
+import errno
 import http.client
+import ipaddress
 import json
+import re
 import socket
 import threading
 import time
@@ -277,6 +280,18 @@ class EgressProxyHandler(BaseHTTPRequestHandler):
         if not host:
             self.send_error(400, "CONNECT needs host:port")
             return
+        if port is None:
+            # A malformed explicit port is a client bug, not a destination: there
+            # is nothing to reach, so nothing to record or to count against the cap.
+            self.send_error(400, "bad CONNECT")
+            return
+        resolved_host = _decoded_scope_host(host)
+        if resolved_host is None:
+            # A scoped literal with no zone (or a host that is neither a DNS
+            # name nor an IPv6 literal): a malformed target, not a destination
+            # — answered before policy, the cap, the journal or any dial.
+            self.send_error(400, "bad CONNECT")
+            return
         if self._refuses(bot, host, port):
             # myrmidon(EGRESS-B): recorded before answering, so a refusal is
             # visible both in the journal and on the project page.
@@ -290,41 +305,107 @@ class EgressProxyHandler(BaseHTTPRequestHandler):
             self._journal(bot=bot, method="CONNECT", host=host, port=port, scheme="https", result=TUNNEL_CAP_RESULT)
             self.send_error(TUNNEL_CAP_STATUS, "per-client tunnel limit reached; retry later")
             return
+        upstream: socket.socket | None = None
         try:
-            upstream = socket.create_connection((host, port), self.proxy.config.connect_timeout_sec)
-        except OSError as exc:
-            self.proxy.tunnel_cap.release(bot)
-            self._journal(bot=bot, method="CONNECT", host=host, port=port, scheme="https", result=f"error:{exc.errno or 0}")
-            self.send_error(502, "cannot reach the destination")
-            return
-        self._journal(bot=bot, method="CONNECT", host=host, port=port, scheme="https", result="ok")
-        try:
-            # The 200 answer goes inside the try: a client that disconnects
-            # between acquire and this reply must still release its cap slot
-            # (the finally below), or the slot leaks for the lifetime of the
-            # process once the client is at the cap.
+            try:
+                upstream = _connect_with_cloudflare_ipv4_fallback(
+                    resolved_host,
+                    port,
+                    self.proxy.config.connect_timeout_sec,
+                )
+            except (OSError, UnicodeError) as exc:
+                errno_value = getattr(exc, "errno", 0)
+                self._journal(
+                    bot=bot,
+                    method="CONNECT",
+                    host=host,
+                    port=port,
+                    scheme="https",
+                    result=f"error:{errno_value or 0}",
+                )
+                self.send_error(502, "cannot reach the destination")
+                return
+            self._journal(bot=bot, method="CONNECT", host=host, port=port, scheme="https", result="ok")
             self.send_response(200, "Connection Established")
             self.end_headers()
             self.close_connection = True
             _Tunnel(self.connection, upstream, idle_sec=self.proxy.config.tunnel_idle_sec).run()
         finally:
+            if upstream is not None:
+                # The cap must be freed and a pending journal/tunnel error must
+                # reach the caller even if the close itself fails.
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
             self.proxy.tunnel_cap.release(bot)
 
     # -- plain HTTP -------------------------------------------------------
 
+    def _send_malformed_forward_target(self) -> None:
+        self.send_error(400, "malformed forward target")
+        self.close_connection = True
+
     def _handle_forward(self) -> None:
         bot = self._bot()
-        parts = urlsplit(self.path)
-        if parts.scheme not in ("http",) or not parts.hostname:
-            # A request for the proxy itself: the only one that is not a
-            # destination. Used by the container health check.
+        # A bracket that never closes (or otherwise misuses the IPv6 form)
+        # breaks urlsplit itself; a port that is not digits or out of range
+        # breaks the `.port` property; an explicit port 0 is no destination
+        # either. All three are client bugs — 400, and nothing is recorded or
+        # dialed. An empty port (`host:/`) reads as `.port is None`, exactly
+        # like a missing one, so both take the default and only an explicit 0
+        # is refused.
+        try:
+            parts = urlsplit(self.path)
+        except ValueError:
+            self._send_malformed_forward_target()
+            return
+        if parts.scheme == "http" and not parts.hostname:
+            self._send_malformed_forward_target()
+            return
+        if parts.scheme != "http":
+            # Only relative-form (origin-form) requests reach the proxy's own
+            # control endpoints. Any nonempty scheme this proxy does not serve
+            # — with or without an authority — is a bad target, never a local
+            # call.
+            if parts.scheme:
+                self._send_malformed_forward_target()
+                return
             self._handle_local(parts)
             return
         host = parts.hostname
-        port = parts.port or 80
+        # A URL-host may only be bracketed when it is an address literal
+        # (IPv6, zone ID); a DNS name or an unsupported IPvFuture inside
+        # brackets is refused exactly like the CONNECT path, before policy,
+        # journal or dial.
+        if parts.scheme == "http" and _bracketed_url_host(self.path) is False:
+            # A bracketed URL-host that is not an address literal (a DNS name
+            # in brackets) or one this resolver cannot dial (an IPvFuture):
+            # refused exactly like the CONNECT path, before policy, journal
+            # or dial. Brackets in the path or the query are ordinary
+            # characters and never trigger this.
+            self._send_malformed_forward_target()
+            return
+        try:
+            parsed_port = parts.port
+        except ValueError:
+            self._send_malformed_forward_target()
+            return
+        if parsed_port == 0:
+            self._send_malformed_forward_target()
+            return
+        port = parsed_port or 80
         path = parts.path or "/"
         if parts.query:
             path = f"{path}?{parts.query}"
+
+        resolved_host = _decoded_scope_host(host)
+        if resolved_host is None:
+            # A scoped literal with no zone (or a host that is neither a DNS
+            # name nor an IPv6 literal): a malformed target, answered before
+            # policy, the journal, the body or any dial.
+            self._send_malformed_forward_target()
+            return
 
         if self._refuses(bot, host, port):
             # myrmidon(EGRESS-B): refused before the body is read and before any
@@ -336,11 +417,11 @@ class EgressProxyHandler(BaseHTTPRequestHandler):
         body = self._read_body()
         upstream: http.client.HTTPConnection | None = None
         try:
-            upstream = http.client.HTTPConnection(host, port, timeout=self.proxy.config.connect_timeout_sec)
+            upstream = http.client.HTTPConnection(resolved_host, port, timeout=self.proxy.config.connect_timeout_sec)
             upstream.request(self.command, path, body=body, headers=self._forward_headers())
             response = upstream.getresponse()
             payload = response.read()
-        except (OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException, UnicodeError) as exc:
             self._journal(bot=bot, method=self.command, host=host, port=port, scheme="http", result=f"error:{type(exc).__name__}")
             self.send_error(502, "cannot reach the destination")
             return
@@ -449,22 +530,243 @@ class EgressProxyHandler(BaseHTTPRequestHandler):
         print(f"{self.address_string()} {message}", flush=True)
 
 
-def _split_host_port(authority: str, *, default_port: int) -> tuple[str, int]:
-    authority = authority.strip()
-    if authority.startswith("["):  # [::1]:443
-        host, _, rest = authority[1:].partition("]")
-        _, _, raw_port = rest.partition(":")
-        return host, _int_or(raw_port, default_port)
-    host, sep, raw_port = authority.partition(":")
-    return host.strip(), _int_or(raw_port if sep else "", default_port)
+_CLOUDFLARE_CHALLENGE_HOST = "brunhild.challenges.cloudflare.com"
+_FALLBACK_ERRNOS = frozenset(
+    {
+        errno.EAFNOSUPPORT,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.EPROTONOSUPPORT,
+    }
+)
 
 
-def _int_or(raw: str, default: int) -> int:
+def _cloudflare_embedded_ipv4(address: str) -> str | None:
+    """Decode Cloudflare's IPv4-mapped IPv6 address form, if applicable."""
     try:
-        value = int(raw)
-    except ValueError:
+        parsed = ipaddress.IPv6Address(address)
+    except ipaddress.AddressValueError:
+        return None
+    packed = parsed.packed
+    prefix = ipaddress.IPv6Address("2606:4700::").packed[:4]
+    if packed[:4] != prefix or packed[4:12] != b"\x00" * 8 or packed[12:14] != b"\x68\x12":
+        return None
+    return str(ipaddress.IPv4Address(packed[12:]))
+
+
+def _connect_address(address: tuple, deadline: float) -> socket.socket:
+    family, _, _, _, sockaddr = address
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise socket.timeout("connect budget exhausted before connect()")
+    upstream = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        # Creating the socket costs time too; the budget is rechecked here so a
+        # connect() is never dialed with an already spent timeout.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("connect budget exhausted after socket creation")
+        upstream.settimeout(remaining)
+        upstream.connect(sockaddr)
+        # The dial budget is spent: an established tunnel must not inherit it
+        # as a near-instant socket timeout (the idle limit is `_Tunnel`'s own).
+        upstream.settimeout(None)
+        return upstream
+    except BaseException:
+        # A close that fails must not mask the error that is already on its way
+        # up; the socket is going away with the call either way.
+        try:
+            upstream.close()
+        except OSError:
+            pass
+        raise
+
+
+def _connect_with_cloudflare_ipv4_fallback(host: str, port: int, timeout: float) -> socket.socket:
+    """Connect from one DNS snapshot, with a narrow Cloudflare IPv4 fallback.
+
+    `host` arrives already decoded (`_decoded_scope_host` at the handler); it
+    is resolved as given, never decoded twice — a numeric zone would become a
+    bare `%25` on the second pass and be refused as malformed."""
+    addresses = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not addresses:
+        raise OSError(errno.EHOSTUNREACH, "no addresses returned")
+    deadline = time.monotonic() + timeout
+    all_cloudflare_ipv6 = all(
+        family == socket.AF_INET6 and _cloudflare_embedded_ipv4(sockaddr[0]) is not None
+        for family, _, _, _, sockaddr in addresses
+    )
+    # Every candidate is tried; the one that answered wins. A failure stops
+    # nothing — a proxy answers on several addresses, and the next one is as
+    # good as the first. If none answers, the last error is remembered, and a
+    # non-eligible one (a refusal, not a missing route) is surfaced instead:
+    # it must reach the client and must not open the IPv4 fallback.
+    last_error: OSError | None = None
+    last_non_eligible_error: OSError | None = None
+    for address in addresses:
+        try:
+            return _connect_address(address, deadline)
+        except OSError as exc:
+            last_error = exc
+            if exc.errno not in _FALLBACK_ERRNOS:
+                last_non_eligible_error = exc
+    assert last_error is not None  # the loop only ends here when every candidate failed
+    if last_non_eligible_error is not None:
+        raise last_non_eligible_error
+    if (
+        host.rstrip(".").lower() != _CLOUDFLARE_CHALLENGE_HOST
+        or port != 443
+        or not all_cloudflare_ipv6
+    ):
+        raise last_error
+
+    fallback_hosts: list[str] = []
+    for _, _, _, _, sockaddr in addresses:
+        decoded = _cloudflare_embedded_ipv4(sockaddr[0])
+        assert decoded is not None
+        if decoded not in fallback_hosts:
+            fallback_hosts.append(decoded)
+    # Same rule inside the fallback: the eligible errnos that opened it have
+    # already been checked, so only the last error decides here.
+    fallback_errors: list[OSError] = []
+    for fallback_host in fallback_hosts:
+        try:
+            return _connect_address(
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", (fallback_host, port)),
+                deadline,
+            )
+        except OSError as exc:
+            fallback_errors.append(exc)
+    raise fallback_errors[-1]
+
+
+def _bracketed_literal_host(host: str) -> bool:
+    """True for a bracketed address literal in URL-host form (`::1` or an RFC
+    6874 zone ID): what sits between `[ ]` is never a DNS name. An RFC 3986
+    IPvFuture is a bracketed literal too, but a format this resolver does not
+    support — callers that must fail closed reject it separately."""
+    if "[" in host or "]" in host:
+        return False
+    if re.fullmatch(r"[vV][0-9A-Fa-f]+\.[A-Za-z0-9._~!$&'()*+,;=:-]+", host):
+        return True
+    try:
+        ipaddress.IPv6Address(host)
+    except ipaddress.AddressValueError:
+        return False
+    return True
+
+
+def _unsupported_literal_host(host: str) -> bool:
+    """True for a bracketed literal whose format the resolver cannot dial: an
+    RFC 3986 IPvFuture would be sent to DNS as if its payload were a name."""
+    return bool(re.fullmatch(r"[vV][0-9A-Fa-f]+\.[A-Za-z0-9._~!$&'()*+,;=:-]+", host))
+
+
+def _decoded_scope_host(host: str) -> str | None:
+    """The host as the resolver wants it — for a scoped IPv6 literal only:
+    RFC 6874 spells the zone `%25zone` in a URI, but `socket` reads `%zone`,
+    so the scope is decoded once here. `None` for a host this resolver cannot
+    dial: a scoped literal with no zone (a bare `%25`) or anything that is
+    not an IPv6 literal at all with a `%` in it — the caller refuses it as a
+    malformed target instead of dialing a different destination than policy
+    and journal saw."""
+    if "%" not in host:
+        return host
+    try:
+        ipaddress.IPv6Address(host)
+    except ipaddress.AddressValueError:
+        return None
+    if host.endswith("%25"):
+        return None  # a zone delimiter with no zone
+    decoded = host.replace("%25", "%", 1)
+    return decoded[:-1] if decoded.endswith("%") else decoded
+
+
+def _bracketed_url_host(target: str) -> bool | None:
+    """The bracketed-host verdict of an absolute-form HTTP target, or `None`
+    when the target has no bracketed host.
+
+    Only the authority may carry brackets: the part between `://` and the
+    first `/` or `?`. A bracketed host that is not an address literal (a DNS
+    name in brackets) or that this resolver cannot dial (an IPvFuture) is
+    False; a real literal is True; no bracketed host is None — brackets in
+    the path or the query are ordinary characters, not host markers."""
+    authority = target.split("//", 1)[1] if "//" in target else ""
+    authority = authority.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    # urlsplit applies the userinfo@ host split, but the brackets live in the
+    # raw authority: the host check must look at what follows the last `@`,
+    # exactly where the bracketed host sits.
+    hostpart = authority.rpartition("@")[2]
+    if not hostpart.startswith("["):
+        return None
+    closing = hostpart.find("]")
+    if closing == -1:
+        return False
+    host = hostpart[1:closing]
+    return _bracketed_literal_host(host) and not _unsupported_literal_host(host)
+
+
+def _split_host_port(authority: str, *, default_port: int) -> tuple[str, int | None]:
+    """The host and port of a CONNECT authority, or `None` for a malformed port.
+
+    `default_port` answers only a missing port: an explicit port must still be
+    nothing but ASCII digits in 1..65535, and anything else is `None` — the
+    caller refuses such an authority before dialing, journaling or counting a
+    tunnel. `int()` would also take `+443`, `4_43` and `-443`, so the digits are
+    checked by hand.
+    """
+    authority = authority.strip()
+    # A CONNECT authority is a host[:port] and nothing else, bracketed or not:
+    # the delimiters of a URL beyond it make the target malformed — and its
+    # query (tokens!) must never reach the journal verbatim under a mangled
+    # host. Checked before either branch.
+    if any(c in authority for c in "/?#"):
+        return "", None
+    if authority.startswith("["):  # [::1]:443
+        host, closing, rest = authority[1:].partition("]")
+        if not closing:
+            # The bracket is never closed: the remainder must at least look
+            # like an address literal (it carries `:`), else the `[` is a
+            # malformed edge of a DNS name and the authority is refused.
+            if ":" not in host:
+                return "", None
+            return host, None
+        # Bracketed literals are either IPv6 (including RFC 6874 zone IDs) or
+        # RFC 3986 IPvFuture; brackets do not delimit DNS names.
+        if not _bracketed_literal_host(host):
+            return "", None
+        if re.fullmatch(r"[vV][0-9A-Fa-f]+\.[A-Za-z0-9._~!$&'()*+,;=:-]+", host):
+            # A bracketed IPvFuture literal is a future address format this
+            # resolver does not support: it must fail closed here, never be
+            # handed to DNS as if the future-version payload were a hostname.
+            return "", None
+        # After the closing bracket only an optional `:port` may follow;
+        # `[::1]junk:443` is a malformed authority, not a destination.
+        if rest and not rest.startswith(":"):
+            return host, None
+        return host, _port_or_default(rest[1:] if rest else "", default_port)
+    # A stray bracket outside the bracketed form is as malformed as the one
+    # it matches: no DNS name carries one.
+    if "]" in authority or "[" in authority:
+        return "", None
+    host, sep, raw_port = authority.partition(":")
+    return host.strip(), _port_or_default(raw_port if sep else "", default_port)
+
+
+def _port_or_default(raw: str, default: int) -> int | None:
+    if not raw:
         return default
-    return value if 0 < value < 65536 else default
+    if not (raw.isascii() and raw.isdigit()):
+        return None
+    # int() raises ValueError for a digit string longer than CPython's
+    # int-conversion limit, and it counts leading zeros too, so the digits are
+    # stripped and bounded here and the conversion runs on them: a port has at
+    # most 5 significant digits, anything longer is not a port.
+    digits = raw.lstrip("0")
+    if len(digits) > 5:
+        return None
+    value = int(digits or "0")
+    return value if 0 < value < 65536 else None
 
 
 class EgressProxyServer(ThreadingHTTPServer):

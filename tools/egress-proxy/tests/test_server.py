@@ -12,6 +12,8 @@ mode records, it does not refuse, so this is the only error path it has.
 from __future__ import annotations
 
 import base64
+import contextlib
+import errno
 import io
 import json
 import socket
@@ -21,11 +23,24 @@ import traceback
 import unittest
 import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from unittest import mock
+
+
+_Socket = socket.socket
 
 from egress_proxy.config import BotEntry, Config
 from egress_proxy.journal import DestinationJournal
-from egress_proxy.server import EgressProxyServer, _Tunnel
+from egress_proxy.server import (
+    EgressProxyHandler,
+    EgressProxyServer,
+    _cloudflare_embedded_ipv4,
+    _connect_address,
+    _connect_with_cloudflare_ipv4_fallback,
+    _decoded_scope_host,
+    _split_host_port,
+    _Tunnel,
+)
 
 #: The harness closes sockets by letting them go out of scope; the proxy's own
 #: per-request connections are the runtime's business, not a leak to report here.
@@ -43,6 +58,443 @@ class _TargetHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         pass
+
+
+class CloudflareFallbackTest(unittest.TestCase):
+    def test_decodes_only_cloudflare_embedded_ipv4_addresses(self) -> None:
+        self.assertEqual(_cloudflare_embedded_ipv4("2606:4700::6812:1092"), "104.18.16.146")
+        self.assertEqual(_cloudflare_embedded_ipv4("2606:4700::6812:1192"), "104.18.17.146")
+        self.assertIsNone(_cloudflare_embedded_ipv4("2606:4701::6812:1092"))
+        self.assertIsNone(_cloudflare_embedded_ipv4("2001:db8::6812:1092"))
+        self.assertIsNone(_cloudflare_embedded_ipv4("2606:4700::1"))
+        self.assertIsNone(_cloudflare_embedded_ipv4("104.18.16.146"))
+
+    @mock.patch("egress_proxy.server.socket.socket")
+    @mock.patch("egress_proxy.server.socket.getaddrinfo")
+    def test_falls_back_to_both_decoded_ipv4_candidates_after_ipv6_no_route(
+        self, getaddrinfo: mock.Mock, socket_factory: mock.Mock
+    ) -> None:
+        getaddrinfo.return_value = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6812:1092", 443, 0, 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6812:1192", 443, 0, 0)),
+        ]
+        first_ipv6 = mock.Mock(spec=_Socket)
+        second_ipv6 = mock.Mock(spec=_Socket)
+        first_ipv4 = mock.Mock(spec=_Socket)
+        second_ipv4 = mock.Mock(spec=_Socket)
+        first_ipv6.connect.side_effect = OSError(errno.ENETUNREACH, "network unreachable")
+        second_ipv6.connect.side_effect = OSError(errno.EHOSTUNREACH, "host unreachable")
+        first_ipv4.connect.side_effect = OSError(errno.ENETUNREACH, "network unreachable")
+        socket_factory.side_effect = [first_ipv6, second_ipv6, first_ipv4, second_ipv4]
+
+        result = _connect_with_cloudflare_ipv4_fallback("BRUNHILD.CHALLENGES.CLOUDFLARE.COM.", 443, 7)
+
+        self.assertIs(result, second_ipv4)
+        self.assertEqual(
+            [call.args for call in first_ipv4.connect.call_args_list + second_ipv4.connect.call_args_list],
+            [(('104.18.16.146', 443),), (('104.18.17.146', 443),)],
+        )
+        first_ipv6.close.assert_called_once()
+        second_ipv6.close.assert_called_once()
+        first_ipv4.close.assert_called_once()
+        getaddrinfo.assert_called_once_with(
+            "BRUNHILD.CHALLENGES.CLOUDFLARE.COM.", 443, 0, socket.SOCK_STREAM
+        )
+
+    @mock.patch("egress_proxy.server.socket.socket")
+    @mock.patch("egress_proxy.server.socket.getaddrinfo")
+    def test_normal_connection_uses_snapshot_without_fallback(
+        self, getaddrinfo: mock.Mock, socket_factory: mock.Mock
+    ) -> None:
+        getaddrinfo.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))]
+        upstream = mock.Mock(spec=_Socket)
+        socket_factory.return_value = upstream
+
+        result = _connect_with_cloudflare_ipv4_fallback("example.com", 443, 7)
+
+        self.assertIs(result, upstream)
+        getaddrinfo.assert_called_once()
+        # The whole dial on the returned socket, in order: dial-budget
+        # timeout, connect, back to blocking mode. The reset after connect()
+        # is the load-bearing line — before connect it would kill the dial
+        # timeout, and its absence leaves the tunnel a near-instant timeout.
+        self.assertEqual(
+            upstream.method_calls,
+            [
+                mock.call.settimeout(mock.ANY),
+                mock.call.connect(("192.0.2.1", 443)),
+                mock.call.settimeout(None),
+            ],
+        )
+
+    @mock.patch("egress_proxy.server.socket.socket")
+    @mock.patch("egress_proxy.server.socket.getaddrinfo")
+    def test_a_refusal_preceding_a_route_error_is_surfaced_and_blocks_fallback(
+        self, getaddrinfo: mock.Mock, socket_factory: mock.Mock
+    ) -> None:
+        # Every candidate is a fallback-eligible Cloudflare IPv6 address, so the
+        # IPv4 fallback gate is armed: a refusal (not a missing route) on the
+        # first candidate must surface as the raised error, come what may after
+        # it, and must not open the fallback.
+        getaddrinfo.return_value = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6812:1092", 443, 0, 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6812:1192", 443, 0, 0)),
+        ]
+        first_error = OSError(errno.ECONNREFUSED, "connection refused")
+        first_socket = mock.Mock(spec=_Socket)
+        first_socket.connect.side_effect = first_error
+        second_socket = mock.Mock(spec=_Socket)
+        second_socket.connect.side_effect = OSError(errno.ENETUNREACH, "network unreachable")
+        socket_factory.side_effect = [first_socket, second_socket]
+
+        with self.assertRaises(OSError) as raised:
+            _connect_with_cloudflare_ipv4_fallback("brunhild.challenges.cloudflare.com", 443, 7)
+
+        self.assertIs(raised.exception, first_error)
+        self.assertEqual(socket_factory.call_count, 2)
+        first_socket.close.assert_called_once()
+        second_socket.close.assert_called_once()
+
+    @mock.patch("egress_proxy.server.socket.getaddrinfo")
+    def test_dns_failure_is_not_masked(self, getaddrinfo: mock.Mock) -> None:
+        failure = socket.gaierror(-2, "name or service not known")
+        getaddrinfo.side_effect = failure
+
+        with self.assertRaises(socket.gaierror) as raised:
+            _connect_with_cloudflare_ipv4_fallback("brunhild.challenges.cloudflare.com", 443, 7)
+
+        self.assertIs(raised.exception, failure)
+
+    @mock.patch("egress_proxy.server._Tunnel")
+    @mock.patch("egress_proxy.server._connect_with_cloudflare_ipv4_fallback")
+    def test_connect_cleanup_closes_upstream_and_releases_cap_if_journal_raises(
+        self, connect: mock.Mock, tunnel: mock.Mock
+    ) -> None:
+        handler = EgressProxyHandler.__new__(EgressProxyHandler)
+        upstream = mock.Mock(spec=_Socket)
+        # The close itself failing must not mask the journal error below.
+        upstream.close.side_effect = OSError("close failed")
+        connect.return_value = upstream
+        handler.server = SimpleNamespace(
+            config=SimpleNamespace(connect_timeout_sec=7, tunnel_idle_sec=None),
+            tunnel_cap=SimpleNamespace(acquire=mock.Mock(return_value=True), release=mock.Mock()),
+        )
+        handler.path = "example.com:443"
+        handler.connection = mock.Mock(spec=_Socket)
+        handler.close_connection = False
+        handler._bot = mock.Mock(return_value="agent-a")
+        handler._refuses = mock.Mock(return_value=False)
+        handler._journal = mock.Mock(side_effect=[RuntimeError("journal failed")])
+        handler.send_response = mock.Mock()
+        handler.end_headers = mock.Mock()
+        handler.send_error = mock.Mock()
+
+        with self.assertRaisesRegex(RuntimeError, "journal failed"):
+            handler.do_CONNECT()
+
+        upstream.close.assert_called_once()
+        handler.proxy.tunnel_cap.release.assert_called_once_with("agent-a")
+        handler.send_response.assert_not_called()
+        tunnel.assert_not_called()
+
+    @mock.patch("egress_proxy.server.socket.getaddrinfo")
+    @mock.patch("egress_proxy.server.socket.socket")
+    def test_unrelated_host_and_non_443_never_use_fallback(
+        self, socket_factory: mock.Mock, getaddrinfo: mock.Mock
+    ) -> None:
+        getaddrinfo.return_value = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6812:1092", 8443, 0, 0)),
+        ]
+        connection = mock.Mock(spec=_Socket)
+        connection.connect.side_effect = OSError(errno.ENETUNREACH, "network unreachable")
+        socket_factory.return_value = connection
+
+        with self.assertRaises(OSError):
+            _connect_with_cloudflare_ipv4_fallback("example.com", 443, 7)
+        with self.assertRaises(OSError):
+            _connect_with_cloudflare_ipv4_fallback("brunhild.challenges.cloudflare.com", 8443, 7)
+
+        self.assertEqual(socket_factory.call_count, 2)
+        self.assertEqual(getaddrinfo.call_count, 2)
+
+    @mock.patch("egress_proxy.server.socket.getaddrinfo")
+    @mock.patch("egress_proxy.server.socket.socket")
+    def test_a_refused_first_candidate_does_not_abort_the_remaining_ones(
+        self, socket_factory: mock.Mock, getaddrinfo: mock.Mock
+    ) -> None:
+        # ECONNREFUSED is not an eligible errno: it must not stop the iteration
+        # and must not open the fallback — but the second candidate still wins.
+        getaddrinfo.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.10", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.11", 443)),
+        ]
+        refused = mock.Mock(spec=_Socket)
+        refused.connect.side_effect = OSError(errno.ECONNREFUSED, "connection refused")
+        good = mock.Mock(spec=_Socket)
+        socket_factory.side_effect = [refused, good]
+
+        result = _connect_with_cloudflare_ipv4_fallback("example.com", 443, 7)
+
+        self.assertIs(result, good)
+        refused.close.assert_called_once()
+        self.assertEqual(socket_factory.call_count, 2)
+
+    @mock.patch("egress_proxy.server.socket.getaddrinfo")
+    @mock.patch("egress_proxy.server.socket.socket")
+    def test_all_candidates_refused_surfaces_the_refusal_and_blocks_fallback(
+        self, socket_factory: mock.Mock, getaddrinfo: mock.Mock
+    ) -> None:
+        # Every direct candidate refuses: the refusal (ECONNREFUSED) is the error
+        # the client must see, and the IPv4 fallback must stay shut.
+        getaddrinfo.return_value = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6812:1092", 443, 0, 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6812:1192", 443, 0, 0)),
+        ]
+        first = mock.Mock(spec=_Socket)
+        second = mock.Mock(spec=_Socket)
+        first.connect.side_effect = OSError(errno.ECONNREFUSED, "connection refused")
+        second.connect.side_effect = OSError(errno.ECONNREFUSED, "connection refused")
+        socket_factory.side_effect = [first, second]
+
+        with self.assertRaises(OSError) as raised:
+            _connect_with_cloudflare_ipv4_fallback("brunhild.challenges.cloudflare.com", 443, 7)
+
+        self.assertEqual(raised.exception.errno, errno.ECONNREFUSED)
+        self.assertEqual(socket_factory.call_count, 2)
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+
+    @mock.patch("egress_proxy.server.socket.getaddrinfo")
+    @mock.patch("egress_proxy.server.socket.socket")
+    def test_refused_ipv4_candidates_do_not_abort_the_fallback(
+        self, socket_factory: mock.Mock, getaddrinfo: mock.Mock
+    ) -> None:
+        # The direct attempts all lack a route, so the fallback opens; its first
+        # IPv4 address refuses, and the second one still answers.
+        getaddrinfo.return_value = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6812:1092", 443, 0, 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6812:1192", 443, 0, 0)),
+        ]
+        first_ipv6 = mock.Mock(spec=_Socket)
+        second_ipv6 = mock.Mock(spec=_Socket)
+        first_ipv4 = mock.Mock(spec=_Socket)
+        second_ipv4 = mock.Mock(spec=_Socket)
+        first_ipv6.connect.side_effect = OSError(errno.ENETUNREACH, "network unreachable")
+        second_ipv6.connect.side_effect = OSError(errno.EHOSTUNREACH, "host unreachable")
+        first_ipv4.connect.side_effect = OSError(errno.ECONNREFUSED, "connection refused")
+        socket_factory.side_effect = [first_ipv6, second_ipv6, first_ipv4, second_ipv4]
+
+        result = _connect_with_cloudflare_ipv4_fallback("brunhild.challenges.cloudflare.com", 443, 7)
+
+        self.assertIs(result, second_ipv4)
+        self.assertEqual(socket_factory.call_count, 4)
+        first_ipv4.close.assert_called_once()
+
+    @mock.patch("egress_proxy.server.socket.getaddrinfo")
+    @mock.patch("egress_proxy.server.socket.socket")
+    def test_a_refusal_after_eligible_failures_is_surfaced_instead_of_the_last_route_error(
+        self, socket_factory: mock.Mock, getaddrinfo: mock.Mock
+    ) -> None:
+        # A non-eligible error is what reaches the client even when an eligible
+        # one came later, and the fallback stays shut.
+        getaddrinfo.return_value = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6812:1092", 443, 0, 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::6812:1192", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443)),
+        ]
+        first = mock.Mock(spec=_Socket)
+        first.connect.side_effect = OSError(errno.ECONNREFUSED, "connection refused")
+        second = mock.Mock(spec=_Socket)
+        second.connect.side_effect = OSError(errno.ENETUNREACH, "network unreachable")
+        third = mock.Mock(spec=_Socket)
+        third.connect.side_effect = OSError(errno.ECONNREFUSED, "connection refused")
+        socket_factory.side_effect = [first, second, third]
+
+        with self.assertRaises(OSError) as raised:
+            _connect_with_cloudflare_ipv4_fallback("brunhild.challenges.cloudflare.com", 443, 7)
+
+        self.assertEqual(raised.exception.errno, errno.ECONNREFUSED)
+        self.assertEqual(socket_factory.call_count, 3)
+
+    @mock.patch("egress_proxy.server.time.monotonic")
+    @mock.patch("egress_proxy.server.socket.getaddrinfo")
+    @mock.patch("egress_proxy.server.socket.socket")
+    def test_an_exhausted_budget_raises_timeout_between_candidates(
+        self, socket_factory: mock.Mock, getaddrinfo: mock.Mock, monotonic: mock.Mock
+    ) -> None:
+        # The first candidate eats the whole budget; the second must fail with
+        # socket.timeout, not dial with settimeout(0) and fail with EINPROGRESS.
+        # A scripted clock makes the budget deterministic — no real time passes:
+        # 1000.00  connect() budget spent; the deadline is 1000.04
+        # 1000.00  first candidate, entry check: 40 ms left, socket created
+        # 1000.04  first candidate, recheck after creation: budget spent →
+        #          timeout raised before connect() was ever dialed
+        # 1000.05  second candidate, entry check: budget already negative, so
+        #          the candidate is refused before its socket is even created
+        getaddrinfo.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.10", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.11", 443)),
+        ]
+        monotonic.side_effect = [1000.00, 1000.00, 1000.04, 1000.05]
+        first = mock.Mock(spec=_Socket)
+        socket_factory.side_effect = [first]
+
+        with self.assertRaises(socket.timeout):
+            _connect_with_cloudflare_ipv4_fallback("example.com", 443, 0.04)
+
+        # The budget check stops the second candidate before a socket is even
+        # created; the failed first one was closed without ever being dialed.
+        self.assertEqual(socket_factory.call_count, 1)
+        first.connect.assert_not_called()
+        first.close.assert_called_once()
+
+    def test_connect_address_refuses_to_dial_without_budget(self) -> None:
+        with mock.patch("egress_proxy.server.socket.socket") as socket_factory:
+            with self.assertRaises(socket.timeout):
+                _connect_address((socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443)), time.monotonic() - 1)
+        socket_factory.assert_not_called()
+
+    def test_connect_address_rechecks_the_budget_after_socket_creation(self) -> None:
+        # Creating the socket eats the last of the budget: connect() must not be
+        # dialed, and the socket must be closed, not leaked. A scripted clock
+        # makes the expiry deterministic: the entry check still has budget left,
+        # the recheck after the socket creation finds it spent — no sleeps.
+        upstream = mock.Mock(spec=_Socket)
+        with mock.patch(
+            "egress_proxy.server.time.monotonic", side_effect=[1000.0, 1000.02]
+        ) as monotonic:
+            with mock.patch("egress_proxy.server.socket.socket", return_value=upstream):
+                with self.assertRaises(socket.timeout):
+                    _connect_address(
+                        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443)),
+                        1000.01,
+                    )
+        # Two reads only: one at entry, one after the creation. The expiry path
+        # ended the call before the socket was configured or dialed.
+        self.assertEqual(monotonic.call_count, 2)
+        upstream.settimeout.assert_not_called()
+        upstream.connect.assert_not_called()
+        upstream.close.assert_called_once()
+
+
+class SplitHostPortTest(unittest.TestCase):
+    """The CONNECT authority: a missing port defaults, a broken one is `None`."""
+
+    def test_missing_port_takes_the_default(self) -> None:
+        self.assertEqual(_split_host_port("example.com", default_port=443), ("example.com", 443))
+        self.assertEqual(_split_host_port("example.com:", default_port=443), ("example.com", 443))
+        self.assertEqual(_split_host_port("[2001:db8::1]", default_port=443), ("2001:db8::1", 443))
+
+    def test_valid_explicit_ports_are_kept(self) -> None:
+        self.assertEqual(_split_host_port("example.com:8443", default_port=443), ("example.com", 8443))
+        self.assertEqual(_split_host_port("example.com:1", default_port=443), ("example.com", 1))
+        self.assertEqual(_split_host_port("example.com:65535", default_port=443), ("example.com", 65535))
+        self.assertEqual(_split_host_port("[2001:db8::1]:9443", default_port=443), ("2001:db8::1", 9443))
+        self.assertEqual(_split_host_port("[fe80::1%25eth0]:443", default_port=443), ("fe80::1%25eth0", 443))
+
+    def test_a_malformed_explicit_port_is_none(self) -> None:
+        for authority in (
+            "example.com:abc",
+            "example.com:0",
+            "example.com:70000",
+            "example.com:-1",
+            "example.com:-443",
+            "example.com:+443",
+            "example.com:4_43",
+        ):
+            with self.subTest(authority=authority):
+                self.assertEqual(_split_host_port(authority, default_port=443), ("example.com", None))
+        self.assertEqual(_split_host_port("[2001:db8::1]:0", default_port=443), ("2001:db8::1", None))
+        self.assertEqual(_split_host_port("[2001:db8::1]:abc", default_port=443), ("2001:db8::1", None))
+        self.assertEqual(_split_host_port("[2001:db8::1]:+443", default_port=443), ("2001:db8::1", None))
+        self.assertEqual(_split_host_port("[2001:db8::1]:4_43", default_port=443), ("2001:db8::1", None))
+
+    def test_junk_after_a_bracketed_authority_is_none(self) -> None:
+        # After the closing bracket only an optional `:port` may follow; anything
+        # else is a malformed authority, not a destination.
+        self.assertEqual(_split_host_port("[::1]junk:443", default_port=443), ("::1", None))
+        self.assertEqual(_split_host_port("[::1]junk", default_port=443), ("::1", None))
+        self.assertEqual(_split_host_port("[2001:db8::1]:443extra", default_port=443), ("2001:db8::1", None))
+
+    def test_an_unclosed_bracket_is_none(self) -> None:
+        # `[::1` with no `]` is a malformed authority, not a destination: with
+        # the bracket never closed there is no boundary between the address and
+        # a trailing port, so the whole remainder stays the host and the port is
+        # `None` — even when the remainder ends in something digit-shaped.
+        self.assertEqual(_split_host_port("[::1", default_port=443), ("::1", None))
+        self.assertEqual(_split_host_port("[::1:443", default_port=443), ("::1:443", None))
+        self.assertEqual(_split_host_port("[2001:db8::1:8443", default_port=443), ("2001:db8::1:8443", None))
+        self.assertEqual(_split_host_port("[x:443", default_port=443), ("x:443", None))
+        # An unclosed bracket that hides a DNS name is refused outright: the
+        # remainder must look like an address literal, or the authority is
+        # malformed ("[example.com" must not dial "example.com").
+        self.assertEqual(_split_host_port("[example.com", default_port=443), ("", None))
+
+    def test_a_bracketed_hostname_is_malformed(self) -> None:
+        # Brackets exist to delimit an IPv6 literal; `[example.com]:443` is a
+        # malformed authority, not a hostname in brackets. The host is dropped
+        # (""), so the malformed authority is refused by the missing-host 400
+        # path rather than dialed under a mangled name.
+        for authority in (
+            "[example.com]:443",
+            "[example.com]",
+            "[example.com]:abc",
+            "[]:443",
+            "[a]:443",
+            "[not:ipv6]:443",
+            "[v1.]:443",
+            "[vG.alpha]:443",
+            "[v1.alpha space]:443",
+        ):
+            with self.subTest(authority=authority):
+                self.assertEqual(_split_host_port(authority, default_port=443), ("", None))
+
+    def test_a_stray_bracket_in_an_unbracketed_host_is_malformed(self) -> None:
+        # No DNS name carries a bracket: a stray bracket (either one) outside
+        # the bracketed form is as malformed as the one it matches.
+        for authority in (
+            "example.com]:443",
+            "example].com",
+            "example.com]",
+            "1]2:443",
+            "]x:443",
+            "example.com[:443",
+            "example[.com",
+            "example.com[",
+            "1[2:443",
+        ):
+            with self.subTest(authority=authority):
+                self.assertEqual(_split_host_port(authority, default_port=443), ("", None))
+
+    def test_bracketed_ipv6_literals_still_parse(self) -> None:
+        self.assertEqual(_split_host_port("[::1]:443", default_port=443), ("::1", 443))
+        # RFC 6874 zone-id form is valid.
+        self.assertEqual(_split_host_port("[fe80::1%25eth0]:8443", default_port=443), ("fe80::1%25eth0", 8443))
+        # But a bracket inside the bracketed form is still malformed.
+        self.assertEqual(_split_host_port("[[]:443", default_port=443), ("", None))
+
+    def test_a_zone_id_scope_is_decoded_for_the_resolver_not_passed_as_uri_text(self) -> None:
+        # RFC 6874 spells the zone `%25eth0` in the URI; the resolver wants
+        # `%eth0`. The scope must be decoded once at the socket boundary — a
+        # literal passed as URI text resolves scope "25eth0", which is wrong.
+        self.assertEqual(_decoded_scope_host("fe80::1%25eth0"), "fe80::1%eth0")
+        self.assertEqual(_decoded_scope_host("fe80::1"), "fe80::1")
+        # A zone delimiter with no zone is a malformed target, not a dial:
+        # the decoder refuses it (None) instead of silently unscoping it.
+        self.assertIsNone(_decoded_scope_host("fe80::1%25"))
+        # A host that is neither a scoped literal nor a plain DNS name (a `%`
+        # with no IPv6 shape) is refused the same way: policy and journal must
+        # never see one destination while another is dialed.
+        self.assertIsNone(_decoded_scope_host("example.com%"))
+        self.assertEqual(_decoded_scope_host("example.com"), "example.com")
+
+    def test_a_bracketed_ipvfuture_literal_is_refused_before_dns(self) -> None:
+        # RFC 3986 IPvFuture is a future address format this resolver does not
+        # support: it fails closed instead of being dialed as a DNS name (both
+        # the lowercase and the RFC-permitted uppercase `V`).
+        for authority in ("[v1.alpha]:443", "[V1.alpha]:443", "[v1.fe80::a+en1]:443", "[v9.x]:443"):
+            with self.subTest(authority=authority):
+                self.assertEqual(_split_host_port(authority, default_port=443), ("", None))
 
 
 class ProxyHarnessTestCase(unittest.TestCase):
@@ -132,6 +584,171 @@ class PlainHttpTest(ProxyHarnessTestCase):
         self.assertEqual(self._lines()[0]["bot"], "unknown")
         self.assertEqual(self._lines()[0]["project"], "")
 
+    def _assert_malformed_forward_target_is_400(self, target: str) -> None:
+        record = mock.patch.object(self.proxy.journal, "record", wraps=self.proxy.journal.record).start()
+        connect = mock.patch("egress_proxy.server.http.client.HTTPConnection").start()
+        handle_error = mock.patch.object(self.proxy, "handle_error").start()
+        try:
+            response = self._request(
+                (
+                    f"GET {target} HTTP/1.0\r\n"
+                    f"Proxy-Authorization: {self._basic('agent-a')}\r\n"
+                    "\r\n"
+                ).encode("ascii")
+            )
+        finally:
+            mock.patch.stopall()
+        self.assertIn(b"400", response.split(b"\r\n", 1)[0])
+        connect.assert_not_called()
+        record.assert_not_called()
+        handle_error.assert_not_called()
+        self.assertEqual(self._lines(), [])
+
+    def test_an_absolute_form_with_an_empty_hostname_is_400_before_dialing_or_journalling(self) -> None:
+        self._assert_malformed_forward_target_is_400("http://:0/healthz")
+
+    def test_an_absolute_form_in_another_scheme_does_not_reach_local_endpoints(self) -> None:
+        # `/healthz` and `/refusals` belong to origin-form requests; an
+        # absolute URL in a scheme this proxy does not serve is a bad target,
+        # not a control-plane call.
+        for target in ("https://127.0.0.1/healthz", "ftp://example.com/file", "https://127.0.0.1:/healthz"):
+            with self.subTest(target=target):
+                self._assert_malformed_forward_target_is_400(target)
+
+    def test_an_absolute_form_with_an_unmatched_bracket_is_400_before_dialing_or_journalling(self) -> None:
+        # urlsplit itself raises on the broken IPv6 form; the proxy answers the
+        # client bug rather than dying mid-request.
+        for target in ("http://[::1/hello", "http://[::1:8123/hello"):
+            with self.subTest(target=target):
+                self._assert_malformed_forward_target_is_400(target)
+
+    def test_a_bracketed_non_literal_url_host_is_400_before_dialing_or_journalling(self) -> None:
+        # The HTTP path checks the bracketed host exactly like CONNECT: a DNS
+        # name or an unsupported IPvFuture inside brackets is a bad target,
+        # never a DNS lookup under the bracket-stripped name.
+        for target in ("http://[example.com]/hello", "http://[v1.alpha]/hello", "http://[V1.alpha]/hello",
+                       "http://user@[v1.alpha]/hello", "http://user:pw@[example.com]:8080/hello"):
+            with self.subTest(target=target):
+                self._assert_malformed_forward_target_is_400(target)
+
+    def test_a_bracket_in_the_query_or_path_is_an_ordinary_character(self) -> None:
+        # Brackets belong to the authority alone: a query or a path may carry
+        # them (a `tag[]=blue` filter) without becoming a host check.
+        captured: dict = {}
+        real = __import__("http.client", fromlist=["HTTPConnection"]).HTTPConnection
+        target_port = self.target.server_port
+
+        class SpyHTTPConnection(real):
+            def __init__(self, host: str, port: int | None = None, timeout: float = 0, **kwargs) -> None:
+                captured["host"], captured["path"] = host, kwargs.get("path")
+                super().__init__(host, target_port, timeout=timeout, **kwargs)
+
+        for target in (f"http://127.0.0.1:{target_port}/hello?tag[]=blue", f"http://127.0.0.1:{target_port}/[x]/hello"):
+            with mock.patch("egress_proxy.server.http.client.HTTPConnection", SpyHTTPConnection):
+                with self.subTest(target=target):
+                    response = self._request(
+                        (
+                            f"GET {target} HTTP/1.0\r\n"
+                            f"Proxy-Authorization: {self._basic('agent-a')}\r\n"
+                            "\r\n"
+                        ).encode("ascii")
+                    )
+            self.assertIn(b"200", response.split(b"\r\n", 1)[0])
+            self.assertEqual(self._lines()[0]["result"], "ok")
+            self.assertEqual(captured["host"], "127.0.0.1")
+
+    def test_an_absolute_form_with_an_explicit_port_0_is_400_before_dialing_or_journalling(self) -> None:
+        # Port 0 is no destination; `parts.port or 80` would silently dial :80
+        # instead, so the explicit zero must be told apart from a missing port.
+        for target in ("http://127.0.0.1:0/hello", "http://[::1]:0/hello"):
+            with self.subTest(target=target):
+                self._assert_malformed_forward_target_is_400(target)
+
+    def test_an_absolute_form_with_an_unusable_port_is_400_before_dialing_or_journalling(self) -> None:
+        # `.port` itself raises for a non-digit or out-of-range port.
+        for target in ("http://127.0.0.1:abc/hello", "http://127.0.0.1:70000/hello"):
+            with self.subTest(target=target):
+                self._assert_malformed_forward_target_is_400(target)
+
+    def test_an_absolute_form_with_an_empty_port_behaves_like_a_missing_one(self) -> None:
+        # `host:/path` reads as `.port is None` — the default applies, there is
+        # no explicit port to refuse. Redirected to the local target, the
+        # request must arrive at port 80.
+        captured: dict = {}
+        real = __import__("http.client", fromlist=["HTTPConnection"]).HTTPConnection
+        target_port = self.target.server_port
+
+        class SpyHTTPConnection(real):
+            def __init__(self, host: str, port: int | None = None, timeout: float = 0, **kwargs) -> None:
+                captured["host"], captured["port"] = host, port
+                super().__init__(host, target_port, timeout=timeout, **kwargs)
+
+        with mock.patch("egress_proxy.server.http.client.HTTPConnection", SpyHTTPConnection):
+            response = self._request(
+                (
+                    "GET http://127.0.0.1:/hello HTTP/1.0\r\n"
+                    f"Proxy-Authorization: {self._basic('agent-a')}\r\n"
+                    "\r\n"
+                ).encode("ascii")
+            )
+        self.assertIn(b"200", response.split(b"\r\n", 1)[0])
+        self.assertEqual(captured["port"], 80)
+        self.assertEqual(self._lines()[0]["result"], "ok")
+
+    def test_a_scoped_literal_is_decoded_at_the_http_dial_boundary(self) -> None:
+        # RFC 6874 spells the zone `%25zone` in the URI; the resolver reads
+        # `%zone`. Removing the decoder at the HTTP dial boundary would leave
+        # this test green, so the host HTTPConnection receives is asserted.
+        captured: dict = {}
+        real = __import__("http.client", fromlist=["HTTPConnection"]).HTTPConnection
+        target_port = self.target.server_port
+
+        class SpyHTTPConnection(real):
+            def __init__(self, host: str, port: int | None = None, timeout: float = 0, **kwargs) -> None:
+                captured["host"] = host
+                super().__init__("127.0.0.1", target_port, timeout=timeout, **kwargs)
+
+        with mock.patch("egress_proxy.server.http.client.HTTPConnection", SpyHTTPConnection):
+            response = self._request(
+                (
+                    "GET http://[fe80::1%25eth0]/hello HTTP/1.0\r\n"
+                    f"Proxy-Authorization: {self._basic('agent-a')}\r\n"
+                    "\r\n"
+                ).encode("ascii")
+            )
+        self.assertIn(b"200", response.split(b"\r\n", 1)[0])
+        self.assertEqual(captured["host"], "fe80::1%eth0")
+        self.assertEqual(self._lines()[0]["result"], "ok")
+
+    def test_an_absolute_form_with_an_explicit_port_80_still_works(self) -> None:
+        # 80 is the default and therefore the dial the tests can observe:
+        # redirect the connection to the local target and check the port the
+        # proxy asked for, so nothing depends on a listener on port 80.
+        captured: dict = {}
+        real = __import__("http.client", fromlist=["HTTPConnection"]).HTTPConnection
+        target_port = self.target.server_port
+
+        class SpyHTTPConnection(real):
+            def __init__(self, host: str, port: int | None = None, timeout: float = 0, **kwargs) -> None:
+                captured["host"], captured["port"] = host, port
+                super().__init__(host, target_port, timeout=timeout, **kwargs)
+
+        with mock.patch("egress_proxy.server.http.client.HTTPConnection", SpyHTTPConnection):
+            response = self._request(
+                (
+                    "GET http://127.0.0.1:80/hello HTTP/1.0\r\n"
+                    f"Proxy-Authorization: {self._basic('agent-a')}\r\n"
+                    "\r\n"
+                ).encode("ascii")
+            )
+        self.assertIn(b"200", response.split(b"\r\n", 1)[0])
+        self.assertIn(b"target says hello", response)
+        self.assertEqual(captured["host"], "127.0.0.1")
+        self.assertEqual(captured["port"], 80)
+        lines = self._lines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual((lines[0]["port"], lines[0]["result"]), (80, "ok"))
+
 
 class ConnectTest(ProxyHarnessTestCase):
     def test_connect_opens_a_tunnel_and_records_the_destination(self) -> None:
@@ -177,6 +794,192 @@ class ConnectTest(ProxyHarnessTestCase):
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines[0]["bot"], "unknown")
         self.assertTrue(lines[0]["result"].startswith("error:"), lines[0]["result"])
+
+    def test_a_malformed_explicit_port_is_refused_before_dialing_or_journalling(self) -> None:
+        for authority in (
+            "example.com:abc",
+            "example.com:0",
+            "example.com:70000",
+            "example.com:+443",
+            "example.com:4_43",
+            "[::1]junk:443",
+            # Past CPython's int-conversion limit: int() itself raises here, so
+            # the port bound must answer before the conversion is attempted.
+            "example.com:" + "9" * 4301,
+        ):
+            with self.subTest(authority=authority):
+                with mock.patch("egress_proxy.server._connect_with_cloudflare_ipv4_fallback") as connect:
+                    acquire = mock.patch.object(
+                        self.proxy.tunnel_cap, "acquire", wraps=self.proxy.tunnel_cap.acquire
+                    ).start()
+                    try:
+                        response = self._request(
+                            (
+                                f"CONNECT {authority} HTTP/1.0\r\n"
+                                f"Proxy-Authorization: {self._basic('agent-a')}\r\n"
+                                "\r\n"
+                            ).encode("ascii")
+                        )
+                    finally:
+                        mock.patch.stopall()
+
+                self.assertIn(b"400", response.split(b"\r\n", 1)[0])
+                connect.assert_not_called()
+                acquire.assert_not_called()
+                self.assertEqual(self._lines(), [])
+
+    def test_a_connect_authority_carrying_a_path_query_or_fragment_is_refused_before_dialing_or_journalling(self) -> None:
+        # A CONNECT authority is a host[:port] and nothing else: the delimiters
+        # of a URL beyond it make the target malformed — and its query (tokens!)
+        # must never reach the journal verbatim under a mangled host.
+        for authority in ("example.com/path", "example.com/path?token=value", "example.com#frag", "example.com?x=1",
+                          "[fe80::1%25eth0]/path?x=1", "[::1]?x=1", "[fe80::1%25]#frag",
+                          # The delimiter INSIDE the bracketed form: Python's
+                          # IPv6 parser accepts ? and # in a scope, so the
+                          # early check is what catches these.
+                          "[fe80::1%25eth0?x=1]:443", "[fe80::1%25eth0#frag]:443"):
+            with self.subTest(authority=authority):
+                with mock.patch("egress_proxy.server._connect_with_cloudflare_ipv4_fallback") as connect:
+                    record = mock.patch.object(self.proxy.journal, "record", wraps=self.proxy.journal.record).start()
+                    acquire = mock.patch.object(
+                        self.proxy.tunnel_cap, "acquire", wraps=self.proxy.tunnel_cap.acquire
+                    ).start()
+                    try:
+                        response = self._request(
+                            (
+                                f"CONNECT {authority} HTTP/1.0\r\n"
+                                f"Proxy-Authorization: {self._basic('agent-a')}\r\n"
+                                "\r\n"
+                            ).encode("ascii")
+                        )
+                    finally:
+                        mock.patch.stopall()
+
+                self.assertIn(b"400", response.split(b"\r\n", 1)[0])
+                connect.assert_not_called()
+                acquire.assert_not_called()
+                record.assert_not_called()
+                self.assertEqual(self._lines(), [])
+
+    def test_an_unclosed_bracket_authority_is_refused_before_dialing_or_journalling(self) -> None:
+        # `[::1` never closes the bracket: the port is `None`, so the same
+        # guarantees as a malformed explicit port apply — 400, no dial, no cap,
+        # no journal line. Regression: this must not depend on the length or the
+        # shape of what follows the bracket.
+        for authority in ("[::1", "[::1:443", "[2001:db8::1:8443"):
+            with self.subTest(authority=authority):
+                with mock.patch("egress_proxy.server._connect_with_cloudflare_ipv4_fallback") as connect:
+                    acquire = mock.patch.object(
+                        self.proxy.tunnel_cap, "acquire", wraps=self.proxy.tunnel_cap.acquire
+                    ).start()
+                    try:
+                        response = self._request(
+                            (
+                                f"CONNECT {authority} HTTP/1.0\r\n"
+                                f"Proxy-Authorization: {self._basic('agent-a')}\r\n"
+                                "\r\n"
+                            ).encode("ascii")
+                        )
+                    finally:
+                        mock.patch.stopall()
+
+                self.assertIn(b"400", response.split(b"\r\n", 1)[0])
+                connect.assert_not_called()
+                acquire.assert_not_called()
+                self.assertEqual(self._lines(), [])
+
+    def test_a_bracketed_hostname_is_refused_before_dialing_or_journalling(self) -> None:
+        # `[example.com]:443` is a malformed authority — brackets delimit IPv6
+        # literals, not hostnames — and so is a stray `]` outside the bracketed
+        # form. Both get the same guarantees as a malformed explicit port: 400,
+        # no dial, no cap, no journal line.
+        for authority in (
+            "[example.com]:443",
+            "[example.com]",
+            "[example.com]:abc",
+            "example.com]:443",
+            "example].com",
+        ):
+            with self.subTest(authority=authority):
+                with mock.patch("egress_proxy.server._connect_with_cloudflare_ipv4_fallback") as connect:
+                    acquire = mock.patch.object(
+                        self.proxy.tunnel_cap, "acquire", wraps=self.proxy.tunnel_cap.acquire
+                    ).start()
+                    try:
+                        response = self._request(
+                            (
+                                f"CONNECT {authority} HTTP/1.0\r\n"
+                                f"Proxy-Authorization: {self._basic('agent-a')}\r\n"
+                                "\r\n"
+                            ).encode("ascii")
+                        )
+                    finally:
+                        mock.patch.stopall()
+
+                self.assertIn(b"400", response.split(b"\r\n", 1)[0])
+                connect.assert_not_called()
+                acquire.assert_not_called()
+                self.assertEqual(self._lines(), [])
+
+    def test_a_bracketed_ipv6_authority_is_accepted_and_dialed_as_ipv6(self) -> None:
+        # The host validation must not eat the legitimate form: a bracketed
+        # IPv6 literal still reaches the dialer with its brackets stripped.
+        upstream = mock.Mock(spec=_Socket)
+        upstream.recv.return_value = b""
+        with mock.patch(
+            "egress_proxy.server._connect_with_cloudflare_ipv4_fallback", return_value=upstream
+        ) as connect:
+            with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as sock:
+                sock.sendall(
+                    (
+                        f"CONNECT [2001:db8::1]:{self.target.server_port} HTTP/1.0\r\n"
+                        f"Proxy-Authorization: {self._basic('agent-a')}\r\n"
+                        "\r\n"
+                    ).encode("ascii")
+                )
+                head = sock.recv(4096)
+        self.assertIn(b"200", head.split(b"\r\n", 1)[0])
+        connect.assert_called_once()
+        args, _kwargs = connect.call_args
+        self.assertEqual((args[0], args[1]), ("2001:db8::1", self.target.server_port))
+        lines = self._lines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual((lines[0]["method"], lines[0]["result"]), ("CONNECT", "ok"))
+
+    def test_a_failing_journal_and_a_failing_close_still_release_the_cap(self) -> None:
+        # The upstream close failing (close #1) must not mask the journal error
+        # (journal #2) and must not skip the release. The proxy under test has
+        # a real cap, so the test proves the slot actually went one -> zero.
+        released = threading.Event()
+        upstream = mock.Mock(spec=_Socket)
+        upstream.close.side_effect = OSError("close failed")
+        real_release = self.proxy.tunnel_cap.release
+        self.proxy.tunnel_cap._max = 1
+
+        def release_and_signal(bot: str) -> None:
+            real_release(bot)
+            released.set()
+
+        with (
+            mock.patch("egress_proxy.server._connect_with_cloudflare_ipv4_fallback", return_value=upstream),
+            mock.patch.object(self.proxy.journal, "record", side_effect=RuntimeError("journal failed")),
+            mock.patch.object(self.proxy.tunnel_cap, "release", side_effect=release_and_signal),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            response = self._request(
+                (
+                    f"CONNECT 127.0.0.1:{self.target.server_port} HTTP/1.0\r\n"
+                    f"Proxy-Authorization: {self._basic('agent-a')}\r\n"
+                    "\r\n"
+                ).encode("ascii")
+            )
+
+        self.assertTrue(released.wait(3), "the tunnel cap was never released")
+        self.assertIn("RuntimeError: journal failed", stderr.getvalue())
+        # With the cap of one slot: acquire counted the CONNECT, release must
+        # have returned the count to zero — the slot is free again.
+        self.assertEqual(self.proxy.tunnel_cap.snapshot(), {})
+        self.assertEqual(response, b"")
 
 
 class _RawTarget:
